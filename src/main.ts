@@ -179,11 +179,9 @@ function openConfirmFromResolved(opts: {
   queryText: string;
   name: string;
   source: string;
-  multiplier?: number;
   items: MealSubItem[];
   note?: string;
 }) {
-  const mult = opts.multiplier ?? 1;
   const totals = opts.items.reduce(
     (acc, it) => ({
       kcal: acc.kcal + it.selected.kcal * it.qty,
@@ -200,12 +198,12 @@ function openConfirmFromResolved(opts: {
     queryText: opts.queryText,
     name: opts.name,
     source: opts.source,
-    multiplier: mult,
+    multiplier: 1,
     items: opts.items,
-    kcal: Math.max(0, Math.round(totals.kcal * mult)),
-    proteinG: Math.max(0, round1(totals.proteinG * mult)),
-    fatG: Math.max(0, round1(totals.fatG * mult)),
-    carbsG: Math.max(0, round1(totals.carbsG * mult)),
+    kcal: Math.max(0, Math.round(totals.kcal)),
+    proteinG: Math.max(0, round1(totals.proteinG)),
+    fatG: Math.max(0, round1(totals.fatG)),
+    carbsG: Math.max(0, round1(totals.carbsG)),
     note: opts.note,
   };
   state.modal = 'confirm';
@@ -213,17 +211,18 @@ function openConfirmFromResolved(opts: {
 }
 
 function openEditMeal(meal: MealEntry) {
+  const legacyMult = meal.multiplier && meal.multiplier !== 1 ? meal.multiplier : 1;
   const fallbackCandidate: FoodCandidate = {
     id: `edit-${meal.id}`,
     name: meal.name,
-    servingLabel: 'logged',
-    kcal: meal.multiplier ? Math.round(meal.kcal / meal.multiplier) : meal.kcal,
-    proteinG: meal.multiplier ? round1(meal.proteinG / meal.multiplier) : meal.proteinG,
-    fatG: meal.multiplier ? round1(meal.fatG / meal.multiplier) : meal.fatG,
-    carbsG: meal.multiplier ? round1(meal.carbsG / meal.multiplier) : meal.carbsG,
+    servingLabel: '1 serving',
+    kcal: legacyMult !== 1 ? Math.round(meal.kcal / legacyMult) : meal.kcal,
+    proteinG: legacyMult !== 1 ? round1(meal.proteinG / legacyMult) : meal.proteinG,
+    fatG: legacyMult !== 1 ? round1(meal.fatG / legacyMult) : meal.fatG,
+    carbsG: legacyMult !== 1 ? round1(meal.carbsG / legacyMult) : meal.carbsG,
     source: 'manual',
   };
-  const items: MealSubItem[] =
+  const cloned: MealSubItem[] =
     meal.items && meal.items.length > 0
       ? JSON.parse(JSON.stringify(meal.items))
       : [
@@ -235,6 +234,11 @@ function openEditMeal(meal: MealEntry) {
             candidates: [fallbackCandidate],
           },
         ];
+  // Fold any legacy meal.multiplier into each item's qty so Confirm Meal has one unit stepper.
+  const items = cloned.map((it) => ({
+    ...it,
+    qty: Math.max(0.25, round1((it.qty || 1) * legacyMult)),
+  }));
   state.draft = {
     editingId: meal.id,
     date: meal.date,
@@ -242,7 +246,7 @@ function openEditMeal(meal: MealEntry) {
     queryText: meal.rawQuery ?? meal.name,
     name: meal.name,
     source: meal.source,
-    multiplier: meal.multiplier || 1,
+    multiplier: 1,
     items,
     kcal: meal.kcal,
     proteinG: meal.proteinG,
@@ -256,6 +260,7 @@ function openEditMeal(meal: MealEntry) {
 function recalcDraftMacrosFromItems() {
   const d = state.draft;
   if (!d) return;
+  d.multiplier = 1;
   const raw = d.items.reduce(
     (acc, it) => ({
       kcal: acc.kcal + it.selected.kcal * it.qty,
@@ -265,16 +270,16 @@ function recalcDraftMacrosFromItems() {
     }),
     { kcal: 0, proteinG: 0, fatG: 0, carbsG: 0 }
   );
-  d.kcal = Math.max(0, Math.round(raw.kcal * d.multiplier));
-  d.proteinG = Math.max(0, round1(raw.proteinG * d.multiplier));
-  d.fatG = Math.max(0, round1(raw.fatG * d.multiplier));
-  d.carbsG = Math.max(0, round1(raw.carbsG * d.multiplier));
+  d.kcal = Math.max(0, Math.round(raw.kcal));
+  d.proteinG = Math.max(0, round1(raw.proteinG));
+  d.fatG = Math.max(0, round1(raw.fatG));
+  d.carbsG = Math.max(0, round1(raw.carbsG));
   if (d.items.length > 0) {
     d.name =
       d.items.length === 1
         ? d.items[0].selected.name
         : d.items
-            .map((i) => (i.qty !== 1 ? `${i.qty}x ${i.selected.name}` : i.selected.name))
+            .map((i) => (i.qty !== 1 ? `${i.qty}× ${i.selected.name}` : i.selected.name))
             .join(' + ');
   }
 }
@@ -309,7 +314,6 @@ async function handleAnalyzeTyped(query: string, editingId: string | null = null
     queryText: q,
     name: resolved.mealName,
     source: resolved.sourceSummary,
-    multiplier: state.draft?.multiplier ?? 1,
     items: resolved.items,
     note: resolved.aiError
       ? `AI lookup skipped (${resolved.aiError}). Edit numbers manually or add a Groq key in Settings.`
@@ -860,31 +864,33 @@ function renderConfirmModal(): string {
 
   return `<div class="modal-backdrop" id="modal-backdrop">
     <div class="modal-sheet">
-      <div class="row-between" style="margin-bottom:10px">
-        <strong>${d.editingId ? 'Edit &amp; Re-calculate Meal' : 'Confirm Meal'}</strong>
-        <button type="button" id="btn-close-modal" class="secondary small">Cancel</button>
+      <div class="sheet-grabber" aria-hidden="true"></div>
+      <div class="sheet-header">
+        <button type="button" id="btn-close-modal" class="btn-plain sheet-left">Cancel</button>
+        <strong>${d.editingId ? 'Edit Meal' : 'Confirm Meal'}</strong>
+        <button type="button" id="btn-save-meal-top" class="btn-plain accent sheet-right">Save</button>
       </div>
 
       ${d.note ? `<div class="banner warn">${esc(d.note)}</div>` : ''}
       ${warn.level !== 'ok' ? `<div class="banner ${warn.level}">${esc(warn.messages.join(' · '))}</div>` : ''}
 
       <div class="field" style="margin-bottom:10px">
-        <label>When (Date, Time &amp; Quick Slot)</label>
+        <label>When</label>
         <div class="grid-2" style="margin-bottom:6px">
           <input id="draft-date" type="date" value="${esc(d.date)}" />
           <input id="draft-time" type="time" value="${esc(d.time)}" />
         </div>
-        <div class="chips">
+        <div class="chips-scroll">
           ${MEAL_SLOTS.map(
-            (s) => `<button type="button" class="chip ${d.time === s.time ? 'active' : ''}" data-slot-time="${s.time}">${esc(s.label)} ${s.time}</button>`
+            (s) => `<button type="button" class="chip ${d.time === s.time ? 'active' : ''}" data-slot-time="${s.time}">${esc(s.label)} <span class="muted">${s.time}</span></button>`
           ).join('')}
         </div>
       </div>
 
       <div class="field" style="margin-bottom:10px">
-        <label>Meal Phrase (edit &amp; tap Re-calculate, e.g. "ramen plus seaweed")</label>
+        <label>Meal (edit &amp; tap Re-calculate to change items)</label>
         <div class="omni-row">
-          <input id="draft-query" type="text" value="${esc(d.queryText)}" />
+          <input id="draft-query" type="text" value="${esc(d.name || d.queryText)}" />
           <button type="button" id="btn-recalc" class="secondary" ${d.busy ? 'disabled' : ''}>${d.busy ? '…' : 'Re-calculate'}</button>
         </div>
       </div>
@@ -892,58 +898,52 @@ function renderConfirmModal(): string {
       ${
         d.items.length > 0
           ? `<div style="margin-bottom:10px">
-              <div class="muted" style="margin-bottom:4px">Items (tap chooser to swap variant/style)</div>
+              <div class="muted" style="margin-bottom:4px">Items &amp; Serving Size</div>
               ${d.items
-                .map(
-                  (item, idx) => `<div class="sub-item-card">
-                    <div class="row-between" style="margin-bottom:6px">
-                      <select data-sub-select="${idx}" style="flex:1;min-height:38px;padding:6px 8px;font-size:13px">
-                        ${item.candidates
-                          .map(
-                            (c) => `<option value="${esc(c.id)}" ${c.id === item.selected.id ? 'selected' : ''}>
-                              ${esc(c.name)} (${c.kcal} kcal)
-                            </option>`
-                          )
-                          .join('')}
-                      </select>
-                      <button type="button" class="danger small" data-sub-del="${idx}" title="Remove item">×</button>
+                .map((item, idx) => {
+                  const unit = item.selected.servingLabel || '1 serving';
+                  const hasVariants = item.candidates.length > 1;
+                  return `<div class="sub-item-card">
+                    <div class="row-between" style="align-items:flex-start">
+                      ${
+                        hasVariants
+                          ? `<select data-sub-select="${idx}" style="flex:1;min-height:38px;padding:6px 8px;font-size:13px">
+                              ${item.candidates
+                                .map(
+                                  (c) => `<option value="${esc(c.id)}" ${c.id === item.selected.id ? 'selected' : ''}>
+                                    ${esc(c.name)} · ${c.kcal} kcal / ${esc(c.servingLabel || '1 serving')}
+                                  </option>`
+                                )
+                                .join('')}
+                            </select>`
+                          : `<div style="flex:1;min-width:0">
+                              <div style="font-weight:600;font-size:14px">${esc(item.selected.name)}</div>
+                              <div class="muted num">${item.selected.kcal} kcal per ${esc(unit)}</div>
+                            </div>`
+                      }
+                      <button type="button" class="danger small" data-sub-del="${idx}" aria-label="Remove item">×</button>
                     </div>
-                    <div class="row-between">
-                      <span class="muted num">P ${round1(item.selected.proteinG * item.qty)} · F ${round1(item.selected.fatG * item.qty)} · C ${round1(item.selected.carbsG * item.qty)}</span>
-                      <div style="display:flex;align-items:center;gap:6px">
-                        <button type="button" class="secondary small" data-sub-qty="${idx}" data-delta="-0.5">-</button>
-                        <span class="num">${item.qty}x</span>
-                        <button type="button" class="secondary small" data-sub-qty="${idx}" data-delta="0.5">+</button>
+                    <div class="stepper-row">
+                      <div class="stepper">
+                        <button type="button" class="secondary small" data-sub-qty="${idx}" data-delta="-0.5" aria-label="Decrease quantity">−</button>
+                        <input type="number" step="0.25" min="0.25" data-sub-qty-input="${idx}" value="${item.qty}" aria-label="Quantity" />
+                        <button type="button" class="secondary small" data-sub-qty="${idx}" data-delta="0.5" aria-label="Increase quantity">+</button>
+                        <span class="unit-tag">× ${esc(unit)}</span>
                       </div>
+                      <span class="muted num" data-sub-summary="${idx}">${Math.round(item.selected.kcal * item.qty)} kcal · P ${round1(item.selected.proteinG * item.qty)}g · F ${round1(item.selected.fatG * item.qty)}g · C ${round1(item.selected.carbsG * item.qty)}g</span>
                     </div>
-                  </div>`
-                )
+                  </div>`;
+                })
                 .join('')}
             </div>`
           : ''
       }
 
-      <div class="field" style="margin-bottom:10px">
-        <label>Portion Multiplier</label>
-        <div class="chips">
-          ${[0.5, 0.75, 1, 1.25, 1.5, 2]
-            .map(
-              (m) => `<button type="button" class="chip ${d.multiplier === m ? 'active' : ''}" data-mult="${m}">${m}x</button>`
-            )
-            .join('')}
-        </div>
-      </div>
-
-      <div class="field" style="margin-bottom:8px">
-        <label>Saved Meal Name</label>
-        <input id="draft-name" type="text" value="${esc(d.name)}" />
-      </div>
-
       <div class="grid-4" style="margin-bottom:12px">
         <div class="field"><label>kcal</label><input id="draft-kcal" type="number" value="${d.kcal}" /></div>
-        <div class="field"><label>Protein</label><input id="draft-p" type="number" step="0.1" value="${d.proteinG}" /></div>
-        <div class="field"><label>Fat</label><input id="draft-f" type="number" step="0.1" value="${d.fatG}" /></div>
-        <div class="field"><label>Carbs</label><input id="draft-c" type="number" step="0.1" value="${d.carbsG}" /></div>
+        <div class="field"><label>Protein (g)</label><input id="draft-p" type="number" step="0.1" value="${d.proteinG}" /></div>
+        <div class="field"><label>Fat (g)</label><input id="draft-f" type="number" step="0.1" value="${d.fatG}" /></div>
+        <div class="field"><label>Carbs (g)</label><input id="draft-c" type="number" step="0.1" value="${d.carbsG}" /></div>
       </div>
 
       <div class="omni-row">
@@ -1566,7 +1566,38 @@ function wireConfirmModal() {
       const delta = Number(btn.dataset.delta);
       const item = d.items[idx];
       if (!item) return;
-      item.qty = Math.max(0.5, round1(item.qty + delta));
+      item.qty = Math.max(0.25, round1(item.qty + delta));
+      recalcDraftMacrosFromItems();
+      render();
+    };
+  });
+
+  appEl.querySelectorAll<HTMLInputElement>('[data-sub-qty-input]').forEach((input) => {
+    input.oninput = () => {
+      const idx = Number(input.dataset.subQtyInput);
+      const item = d.items[idx];
+      const val = Number(input.value);
+      if (!item || !Number.isFinite(val) || val <= 0) return;
+      item.qty = round1(val);
+      recalcDraftMacrosFromItems();
+      const setVal = (id: string, v: number) => {
+        const el = document.getElementById(id) as HTMLInputElement | null;
+        if (el) el.value = String(v);
+      };
+      setVal('draft-kcal', d.kcal);
+      setVal('draft-p', d.proteinG);
+      setVal('draft-f', d.fatG);
+      setVal('draft-c', d.carbsG);
+      const sumEl = appEl.querySelector(`[data-sub-summary="${idx}"]`);
+      if (sumEl) {
+        sumEl.textContent = `${Math.round(item.selected.kcal * item.qty)} kcal · P ${round1(item.selected.proteinG * item.qty)}g · F ${round1(item.selected.fatG * item.qty)}g · C ${round1(item.selected.carbsG * item.qty)}g`;
+      }
+    };
+    input.onchange = () => {
+      const idx = Number(input.dataset.subQtyInput);
+      const item = d.items[idx];
+      if (!item) return;
+      item.qty = Math.max(0.25, round1(Number(input.value) || 0.25));
       recalcDraftMacrosFromItems();
       render();
     };
@@ -1576,14 +1607,6 @@ function wireConfirmModal() {
     btn.onclick = () => {
       const idx = Number(btn.dataset.subDel);
       d.items.splice(idx, 1);
-      recalcDraftMacrosFromItems();
-      render();
-    };
-  });
-
-  appEl.querySelectorAll<HTMLButtonElement>('[data-mult]').forEach((btn) => {
-    btn.onclick = () => {
-      d.multiplier = Number(btn.dataset.mult) || 1;
       recalcDraftMacrosFromItems();
       render();
     };
@@ -1599,13 +1622,13 @@ function wireConfirmModal() {
     void runBackgroundSync();
   });
 
-  document.getElementById('btn-save-meal')?.addEventListener('click', async () => {
-    const name = (document.getElementById('draft-name') as HTMLInputElement).value.trim() || d.name;
+  const saveDraftMeal = async () => {
+    const queryText = (document.getElementById('draft-query') as HTMLInputElement).value.trim();
+    const name = queryText || d.name;
     const kcal = Math.max(0, Math.round(Number((document.getElementById('draft-kcal') as HTMLInputElement).value) || 0));
     const proteinG = Math.max(0, round1(Number((document.getElementById('draft-p') as HTMLInputElement).value) || 0));
     const fatG = Math.max(0, round1(Number((document.getElementById('draft-f') as HTMLInputElement).value) || 0));
     const carbsG = Math.max(0, round1(Number((document.getElementById('draft-c') as HTMLInputElement).value) || 0));
-    const queryText = (document.getElementById('draft-query') as HTMLInputElement).value.trim();
     const date = (document.getElementById('draft-date') as HTMLInputElement | null)?.value || d.date;
     const time = (document.getElementById('draft-time') as HTMLInputElement | null)?.value || d.time;
 
@@ -1616,7 +1639,7 @@ function wireConfirmModal() {
       name,
       rawQuery: queryText || name,
       source: d.source,
-      multiplier: d.multiplier,
+      multiplier: 1,
       kcal,
       proteinG,
       fatG,
@@ -1634,7 +1657,9 @@ function wireConfirmModal() {
     state.draft = null;
     render();
     void runBackgroundSync();
-  });
+  };
+  document.getElementById('btn-save-meal')?.addEventListener('click', saveDraftMeal);
+  document.getElementById('btn-save-meal-top')?.addEventListener('click', saveDraftMeal);
 }
 
 function wireRecapModal() {
