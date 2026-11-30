@@ -13,6 +13,7 @@ import {
 } from './core.ts';
 import {
   analyzeWithAiWaterfall,
+  setUnlockHook,
   compressPhotoInRam,
   extractPhotoTime,
   resolveTypedMeal,
@@ -823,7 +824,7 @@ function renderPhotoModal(): string {
       </div>
       ${
         !state.serverStatus.authenticated
-          ? `<div class="banner warn">App is locked. Unlock your passcode in Settings before scanning photos.</div>`
+          ? `<div class="banner warn">Locked: you will be asked for the passcode when you scan.</div>`
           : ''
       }
       <p class="muted" style="margin-top:0">Image stays in temporary RAM only during analysis and is wiped immediately.</p>
@@ -1481,6 +1482,7 @@ function wirePhotoModal() {
       });
     } catch (err) {
       state.photoStatus = err instanceof Error ? err.message : 'Photo scan failed';
+      state.photoBusy = false; // before render, else UI stays on "Scanning…"
       render();
     } finally {
       tempImage = undefined; // Zero bytes retained
@@ -1962,3 +1964,16 @@ async function boot() {
 }
 
 void boot();
+
+// Popup unlock: when AI says 401, ask passcode right there (no trip to Settings).
+setUnlockHook(async () => {
+  const code = window.prompt('Enter app passcode');
+  if (!code) return false;
+  try {
+    await unlockSession(code);
+    state.serverStatus = await fetchServerStatus();
+    return true;
+  } catch {
+    return false;
+  }
+});

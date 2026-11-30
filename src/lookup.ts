@@ -15,6 +15,12 @@ import type {
 
 export const AI_PROXY_URL = './api/ai';
 
+/** Set by the UI: prompts for passcode, returns true if unlocked. */
+let unlockHook: (() => Promise<boolean>) | null = null;
+export function setUnlockHook(fn: () => Promise<boolean>): void {
+  unlockHook = fn;
+}
+
 export interface AiParsedMeal {
   mealName: string;
   source: 'groq' | 'siliconflow';
@@ -305,20 +311,24 @@ export async function analyzeWithAiWaterfall(params: {
   const fetchImpl = params.fetchImpl ?? fetch;
   const messages = buildAiMessages(params);
 
-  const res = await fetchWithTimeout(
-    AI_PROXY_URL,
-    {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        messages,
-        allowPaidFallback: params.settings.allowPaidFallback,
-      }),
-    },
-    22000,
-    fetchImpl
-  );
+  const call = () =>
+    fetchWithTimeout(
+      AI_PROXY_URL,
+      {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages,
+          allowPaidFallback: params.settings.allowPaidFallback,
+        }),
+      },
+      22000,
+      fetchImpl
+    );
+  let res = await call();
+  // Locked? Ask for passcode once (popup), then retry.
+  if (res.status === 401 && unlockHook && (await unlockHook())) res = await call();
 
   const payload = (await res.json().catch(() => ({}))) as {
     source?: 'groq' | 'siliconflow';
@@ -328,7 +338,7 @@ export async function analyzeWithAiWaterfall(params: {
 
   if (!res.ok) {
     if (res.status === 401) {
-      throw new Error('Unlock app passcode in Settings first.');
+      throw new Error('Wrong or missing passcode.');
     }
     if (res.status === 503) {
       throw new Error(payload.error || 'Server AI secrets not configured yet.');
