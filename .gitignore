@@ -5,3 +5,4 @@ public/tempo-compact.json
 *.local
 .env
 .env.*
+.dev.vars
