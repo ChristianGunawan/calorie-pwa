@@ -311,6 +311,7 @@ export async function handleApiRequest(
     const sfModel = (await readEnvSecret(env, 'SILICONFLOW_MODEL')) || DEFAULT_SILICONFLOW_MODEL;
 
     let lastStatus = 503;
+    const notes: string[] = [];
     if (groqKey) {
       try {
         const res = await callUpstreamChat({
@@ -322,8 +323,10 @@ export async function handleApiRequest(
         });
         if (res.ok) return jsonResponse({ source: 'groq', content: res.content }, 200);
         lastStatus = res.status;
-      } catch {
+        notes.push(`Groq ${res.status}`);
+      } catch (e) {
         lastStatus = 502;
+        notes.push(`Groq ${e instanceof Error ? e.name : 'error'}`);
       }
     }
 
@@ -338,8 +341,10 @@ export async function handleApiRequest(
         });
         if (res.ok) return jsonResponse({ source: 'siliconflow', content: res.content }, 200);
         lastStatus = res.status;
-      } catch {
+        notes.push(`SiliconFlow ${res.status}`);
+      } catch (e) {
         lastStatus = 502;
+        notes.push(`SiliconFlow ${e instanceof Error ? e.name : 'error'}`);
       }
     }
 
@@ -347,7 +352,7 @@ export async function handleApiRequest(
       return jsonResponse({ error: 'No AI key configured in server secrets.' }, 503);
     }
     return jsonResponse(
-      { error: `AI provider failed (HTTP ${lastStatus})` },
+      { error: `AI failed: ${notes.join(', ') || lastStatus}` },
       lastStatus === 429 ? 429 : 502
     );
   }
