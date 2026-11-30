@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="28" fill="#0b0f14"/>
+  <circle cx="64" cy="64" r="42" fill="none" stroke="#1e293b" stroke-width="12"/>
+  <circle cx="64" cy="64" r="42" fill="none" stroke="#22c55e" stroke-width="12" stroke-linecap="round" stroke-dasharray="198 66" transform="rotate(-90 64 64)"/>
+  <text x="64" y="71" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="26" font-weight="700" fill="#f8fafc">kcal</text>
+</svg>

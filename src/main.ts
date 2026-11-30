@@ -1,0 +1,1359 @@
+import './styles.css';
+import {
+  computeTargets,
+  currentTimeStr,
+  evaluateBudgetWarnings,
+  round1,
+  searchLocalFoods,
+  serializeMealsCsv,
+  sumMealTotals,
+  todayDateStr,
+} from './core.ts';
+import {
+  analyzeWithAiWaterfall,
+  compressPhotoInRam,
+  resolveTypedMeal,
+  tryCompressImageUrlInRam,
+} from './lookup.ts';
+import {
+  createPrivateGist,
+  deleteMealById,
+  downloadTextFile,
+  fetchArchiveMonthFromGist,
+  listGistArchiveMonths,
+  loadFoodCache,
+  loadMeals,
+  loadProfile,
+  loadSettings,
+  requestPersistentStorage,
+  restoreFromGist,
+  saveFoodCacheItem,
+  saveProfile,
+  saveSettings,
+  syncWithGist,
+  upsertMeal,
+} from './storage.ts';
+import type {
+  AppSettings,
+  CompactFoodTuple,
+  FoodCandidate,
+  GoalMode,
+  MealEntry,
+  MealSubItem,
+  UserProfile,
+} from './types.ts';
+
+type Tab = 'today' | 'weekly' | 'history' | 'settings';
+
+interface DraftMealState {
+  editingId: string | null;
+  date: string;
+  time: string;
+  queryText: string;
+  name: string;
+  source: string;
+  multiplier: number;
+  items: MealSubItem[];
+  kcal: number;
+  proteinG: number;
+  fatG: number;
+  carbsG: number;
+  busy?: boolean;
+  note?: string;
+}
+
+interface AppState {
+  tab: Tab;
+  profile: UserProfile;
+  settings: AppSettings;
+  meals: MealEntry[];
+  cache: FoodCandidate[];
+  tempoTuples: CompactFoodTuple[];
+  omniText: string;
+  modal: 'none' | 'photo' | 'confirm';
+  photoBusy: boolean;
+  photoStatus: string;
+  draft: DraftMealState | null;
+  archiveMonths: string[];
+  selectedArchiveMonth: string;
+  archiveMeals: MealEntry[];
+  archiveCsv: string;
+  archiveLoading: boolean;
+  syncStatus: string;
+}
+
+const state: AppState = {
+  tab: 'today',
+  profile: loadProfile(),
+  settings: loadSettings(),
+  meals: [],
+  cache: [],
+  tempoTuples: [],
+  omniText: '',
+  modal: 'none',
+  photoBusy: false,
+  photoStatus: '',
+  draft: null,
+  archiveMonths: [],
+  selectedArchiveMonth: '',
+  archiveMeals: [],
+  archiveCsv: '',
+  archiveLoading: false,
+  syncStatus: '',
+};
+
+const appEl = document.getElementById('app')!;
+
+function esc(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function getTodayTotals(excludeMealId?: string | null) {
+  const today = todayDateStr();
+  return sumMealTotals(
+    state.meals.filter((m) => m.date === today && m.id !== excludeMealId)
+  );
+}
+
+function openConfirmFromResolved(opts: {
+  editingId: string | null;
+  date?: string;
+  time?: string;
+  queryText: string;
+  name: string;
+  source: string;
+  multiplier?: number;
+  items: MealSubItem[];
+  note?: string;
+}) {
+  const mult = opts.multiplier ?? 1;
+  const totals = opts.items.reduce(
+    (acc, it) => ({
+      kcal: acc.kcal + it.selected.kcal * it.qty,
+      proteinG: acc.proteinG + it.selected.proteinG * it.qty,
+      fatG: acc.fatG + it.selected.fatG * it.qty,
+      carbsG: acc.carbsG + it.selected.carbsG * it.qty,
+    }),
+    { kcal: 0, proteinG: 0, fatG: 0, carbsG: 0 }
+  );
+  state.draft = {
+    editingId: opts.editingId,
+    date: opts.date ?? todayDateStr(),
+    time: opts.time ?? currentTimeStr(),
+    queryText: opts.queryText,
+    name: opts.name,
+    source: opts.source,
+    multiplier: mult,
+    items: opts.items,
+    kcal: Math.max(0, Math.round(totals.kcal * mult)),
+    proteinG: Math.max(0, round1(totals.proteinG * mult)),
+    fatG: Math.max(0, round1(totals.fatG * mult)),
+    carbsG: Math.max(0, round1(totals.carbsG * mult)),
+    note: opts.note,
+  };
+  state.modal = 'confirm';
+  render();
+}
+
+function openEditMeal(meal: MealEntry) {
+  const fallbackCandidate: FoodCandidate = {
+    id: `edit-${meal.id}`,
+    name: meal.name,
+    servingLabel: 'logged',
+    kcal: meal.multiplier ? Math.round(meal.kcal / meal.multiplier) : meal.kcal,
+    proteinG: meal.multiplier ? round1(meal.proteinG / meal.multiplier) : meal.proteinG,
+    fatG: meal.multiplier ? round1(meal.fatG / meal.multiplier) : meal.fatG,
+    carbsG: meal.multiplier ? round1(meal.carbsG / meal.multiplier) : meal.carbsG,
+    source: 'manual',
+  };
+  const items: MealSubItem[] =
+    meal.items && meal.items.length > 0
+      ? JSON.parse(JSON.stringify(meal.items))
+      : [
+          {
+            id: `sub-${meal.id}`,
+            query: meal.rawQuery ?? meal.name,
+            selected: fallbackCandidate,
+            qty: 1,
+            candidates: [fallbackCandidate],
+          },
+        ];
+  state.draft = {
+    editingId: meal.id,
+    date: meal.date,
+    time: meal.time,
+    queryText: meal.rawQuery ?? meal.name,
+    name: meal.name,
+    source: meal.source,
+    multiplier: meal.multiplier || 1,
+    items,
+    kcal: meal.kcal,
+    proteinG: meal.proteinG,
+    fatG: meal.fatG,
+    carbsG: meal.carbsG,
+  };
+  state.modal = 'confirm';
+  render();
+}
+
+function recalcDraftMacrosFromItems() {
+  const d = state.draft;
+  if (!d) return;
+  const raw = d.items.reduce(
+    (acc, it) => ({
+      kcal: acc.kcal + it.selected.kcal * it.qty,
+      proteinG: acc.proteinG + it.selected.proteinG * it.qty,
+      fatG: acc.fatG + it.selected.fatG * it.qty,
+      carbsG: acc.carbsG + it.selected.carbsG * it.qty,
+    }),
+    { kcal: 0, proteinG: 0, fatG: 0, carbsG: 0 }
+  );
+  d.kcal = Math.max(0, Math.round(raw.kcal * d.multiplier));
+  d.proteinG = Math.max(0, round1(raw.proteinG * d.multiplier));
+  d.fatG = Math.max(0, round1(raw.fatG * d.multiplier));
+  d.carbsG = Math.max(0, round1(raw.carbsG * d.multiplier));
+  if (d.items.length > 0) {
+    d.name =
+      d.items.length === 1
+        ? d.items[0].selected.name
+        : d.items
+            .map((i) => (i.qty !== 1 ? `${i.qty}x ${i.selected.name}` : i.selected.name))
+            .join(' + ');
+  }
+}
+
+async function learnCacheItem(candidate: FoodCandidate) {
+  if (candidate.source === 'preset' || candidate.source === 'manual') return;
+  if (state.cache.some((c) => c.name.toLowerCase() === candidate.name.toLowerCase())) return;
+  const cached: FoodCandidate = { ...candidate, source: 'cache' };
+  state.cache.unshift(cached);
+  await saveFoodCacheItem(cached);
+}
+
+async function handleAnalyzeTyped(query: string, editingId: string | null = null) {
+  const q = query.trim();
+  if (!q) return;
+  if (state.draft) {
+    state.draft.busy = true;
+    render();
+  }
+  const resolved = await resolveTypedMeal(q, {
+    cache: state.cache,
+    tempoTuples: state.tempoTuples,
+    settings: state.settings,
+    onCacheLearn: (c) => {
+      void learnCacheItem(c);
+    },
+  });
+  openConfirmFromResolved({
+    editingId,
+    date: state.draft?.date,
+    time: state.draft?.time,
+    queryText: q,
+    name: resolved.mealName,
+    source: resolved.sourceSummary,
+    multiplier: state.draft?.multiplier ?? 1,
+    items: resolved.items,
+    note: resolved.aiError
+      ? `AI lookup skipped (${resolved.aiError}). Edit numbers manually or add a Groq key in Settings.`
+      : undefined,
+  });
+}
+
+async function runBackgroundSync() {
+  if (!state.settings.githubToken.trim() || !state.settings.gistId.trim()) return;
+  try {
+    const res = await syncWithGist({
+      settings: state.settings,
+      profile: state.profile,
+      meals: state.meals,
+      cache: state.cache,
+    });
+    state.meals = res.hotMeals;
+    state.settings.lastSyncAt = res.syncedAt;
+    state.settings.gistAuthError = false;
+    saveSettings(state.settings);
+    state.syncStatus = `Synced at ${new Date(res.syncedAt).toLocaleTimeString()}`;
+    render();
+  } catch (err) {
+    const e = err as Error & { authError?: boolean };
+    if (e.authError) {
+      state.settings.gistAuthError = true;
+      saveSettings(state.settings);
+    }
+    state.syncStatus = e.message;
+    render();
+  }
+}
+
+function renderSuggestionsHtml(query: string): string {
+  const q = query.trim();
+  if (q.length < 2) return '';
+  const hits = searchLocalFoods(q, state.cache, state.tempoTuples, 5);
+  if (hits.length === 0) return '';
+  return `<div class="suggestions">
+    ${hits
+      .map(
+        (h) => `<div class="suggestion-item">
+          <button type="button" class="suggestion-main" data-pick-id="${esc(h.id)}">
+            <span>${esc(h.name)}</span>
+            <span class="muted num">${h.kcal} kcal · P ${h.proteinG} · F ${h.fatG} · C ${h.carbsG} (${esc(h.servingLabel)})</span>
+          </button>
+          <button type="button" class="secondary small" data-stack-name="${esc(h.name)}" title="Add to combo">+</button>
+        </div>`
+      )
+      .join('')}
+  </div>`;
+}
+
+function updateSuggestionsDom() {
+  const box = document.getElementById('omni-suggestions');
+  if (!box) return;
+  box.innerHTML = renderSuggestionsHtml(state.omniText);
+  wireSuggestionButtons(box);
+}
+
+function wireSuggestionButtons(root: Element) {
+  root.querySelectorAll<HTMLButtonElement>('[data-pick-id]').forEach((btn) => {
+    btn.onclick = () => {
+      const id = btn.dataset.pickId!;
+      const hits = searchLocalFoods(state.omniText, state.cache, state.tempoTuples, 8);
+      const hit = hits.find((h) => h.id === id);
+      if (!hit) return;
+      openConfirmFromResolved({
+        editingId: null,
+        queryText: hit.name,
+        name: hit.name,
+        source: hit.source,
+        items: [
+          {
+            id: `pick-${Date.now()}`,
+            query: hit.name,
+            selected: hit,
+            qty: 1,
+            candidates: hits,
+          },
+        ],
+      });
+    };
+  });
+
+  root.querySelectorAll<HTMLButtonElement>('[data-stack-name]').forEach((btn) => {
+    btn.onclick = () => {
+      const name = btn.dataset.stackName!;
+      const input = document.getElementById('omni-input') as HTMLInputElement | null;
+      const cur = state.omniText.trim();
+      state.omniText = cur && !cur.endsWith('+') ? `${name} + ` : `${cur}${name} + `;
+      if (input) {
+        input.value = state.omniText;
+        input.focus();
+      }
+      updateSuggestionsDom();
+    };
+  });
+}
+
+function renderMacroBar(label: string, value: number, target: number, color: string): string {
+  const pct = target > 0 ? Math.min(100, Math.round((value / target) * 100)) : 0;
+  return `<div>
+    <div class="macro-row-head">
+      <span>${esc(label)}</span>
+      <span class="num">${round1(value)} / ${target}g</span>
+    </div>
+    <div class="progress-track">
+      <div class="progress-fill" style="width:${pct}%;background:${color}"></div>
+    </div>
+  </div>`;
+}
+
+function renderOnboarding(): string {
+  const p = state.profile;
+  return `<div class="app-shell">
+    <div class="header">
+      <h1>CalTrack Setup</h1>
+      <span class="badge cut">Cutting Default</span>
+    </div>
+    <div class="card">
+      <p class="muted" style="margin-top:0">Set your body stats once so daily targets and over-budget warnings work offline (0 AI).</p>
+      <div class="chips" style="margin-bottom:12px">
+        ${(['cut', 'maintain', 'bulk'] as GoalMode[])
+          .map(
+            (g) => `<button type="button" class="chip ${p.goal === g ? 'active' : ''}" data-ob-goal="${g}">
+              ${g === 'cut' ? 'Cutting (-500 kcal)' : g === 'maintain' ? 'Maintain (0)' : 'Bulk (+300 kcal)'}
+            </button>`
+          )
+          .join('')}
+      </div>
+      <div class="grid-2" style="margin-bottom:10px">
+        <div class="field"><label>Age</label><input id="ob-age" type="number" value="${p.age}" /></div>
+        <div class="field"><label>Sex</label>
+          <select id="ob-sex">
+            <option value="male" ${p.sex === 'male' ? 'selected' : ''}>Male</option>
+            <option value="female" ${p.sex === 'female' ? 'selected' : ''}>Female</option>
+          </select>
+        </div>
+        <div class="field"><label>Height (cm)</label><input id="ob-height" type="number" value="${p.heightCm}" /></div>
+        <div class="field"><label>Weight (kg)</label><input id="ob-weight" type="number" step="0.5" value="${p.weightKg}" /></div>
+      </div>
+      <div class="field" style="margin-bottom:12px">
+        <label>Activity Level</label>
+        <select id="ob-activity">
+          <option value="1.2" ${p.activity === 1.2 ? 'selected' : ''}>Sedentary (1.2x)</option>
+          <option value="1.375" ${p.activity === 1.375 ? 'selected' : ''}>Light 1–3d/wk (1.375x)</option>
+          <option value="1.55" ${p.activity === 1.55 ? 'selected' : ''}>Moderate 3–5d/wk (1.55x)</option>
+          <option value="1.725" ${p.activity === 1.725 ? 'selected' : ''}>Hard 6–7d/wk (1.725x)</option>
+        </select>
+      </div>
+      <div class="grid-4" style="margin-bottom:14px">
+        <div class="field"><label>kcal</label><input id="ob-kcal" type="number" value="${p.targetKcal}" /></div>
+        <div class="field"><label>Protein</label><input id="ob-p" type="number" value="${p.targetProteinG}" /></div>
+        <div class="field"><label>Fat</label><input id="ob-f" type="number" value="${p.targetFatG}" /></div>
+        <div class="field"><label>Carbs</label><input id="ob-c" type="number" value="${p.targetCarbsG}" /></div>
+      </div>
+      <button type="button" id="ob-start" class="primary" style="width:100%">Start Tracking</button>
+    </div>
+  </div>`;
+}
+
+function renderTodayTab(): string {
+  const today = todayDateStr();
+  const todayMeals = state.meals.filter((m) => m.date === today);
+  const totals = sumMealTotals(todayMeals);
+  const rem = state.profile.targetKcal - totals.kcal;
+  const pct = state.profile.targetKcal > 0 ? Math.min(1, totals.kcal / state.profile.targetKcal) : 0;
+  const circumference = 2 * Math.PI * 46;
+  const offset = circumference * (1 - pct);
+  const ringColor = rem < 0 ? 'var(--danger)' : pct >= 0.9 ? 'var(--warn)' : 'var(--accent)';
+  const warn = evaluateBudgetWarnings(totals, { kcal: 0, proteinG: 0, fatG: 0, carbsG: 0 }, state.profile);
+
+  // Recent deduplicated meals (up to 6) for 1-tap re-log
+  const recents: MealEntry[] = [];
+  const seenNames = new Set<string>();
+  for (const m of state.meals) {
+    const key = m.name.toLowerCase();
+    if (seenNames.has(key)) continue;
+    seenNames.add(key);
+    recents.push(m);
+    if (recents.length >= 6) break;
+  }
+
+  return `${
+    warn.level !== 'ok'
+      ? `<div class="banner ${warn.level}">${esc(warn.messages.join(' · '))}</div>`
+      : ''
+  }
+  <div class="card">
+    <div class="ring-wrap">
+      <div class="ring-box">
+        <svg width="116" height="116" viewBox="0 0 116 116">
+          <circle cx="58" cy="58" r="46" fill="none" stroke="var(--surface-2)" stroke-width="11" />
+          <circle cx="58" cy="58" r="46" fill="none" stroke="${ringColor}" stroke-width="11"
+            stroke-linecap="round" stroke-dasharray="${circumference}" stroke-dashoffset="${offset}"
+            transform="rotate(-90 58 58)" />
+        </svg>
+        <div class="ring-center">
+          <div class="ring-kcal num" style="color:${rem < 0 ? 'var(--danger)' : 'var(--text)'}">${rem >= 0 ? rem : `+${Math.abs(rem)}`}</div>
+          <div class="ring-sub">${rem >= 0 ? 'kcal left' : 'kcal over'}</div>
+        </div>
+      </div>
+      <div class="macros-col">
+        <div class="muted num">${totals.kcal} / ${state.profile.targetKcal} kcal eaten</div>
+        ${renderMacroBar('Protein', totals.proteinG, state.profile.targetProteinG, 'var(--protein)')}
+        ${renderMacroBar('Fat', totals.fatG, state.profile.targetFatG, 'var(--fat)')}
+        ${renderMacroBar('Carbs', totals.carbsG, state.profile.targetCarbsG, 'var(--carbs)')}
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Log Meal (Photo or Type)</div>
+    <div class="omni-row">
+      <input id="omni-input" type="text" value="${esc(state.omniText)}" placeholder="e.g. matsuya size xl, mcd big mac combo L fries L coke" />
+      <button id="btn-analyze" type="button" class="primary">Analyze</button>
+      <button id="btn-open-photo" type="button" class="secondary" title="Scan photo">📷</button>
+    </div>
+    <div id="omni-suggestions">${renderSuggestionsHtml(state.omniText)}</div>
+  </div>
+
+  ${
+    recents.length > 0
+      ? `<div class="card">
+          <div class="card-title">1-Tap Recent Meals</div>
+          <div class="chips">
+            ${recents
+              .map(
+                (r) => `<button type="button" class="chip" data-recent-id="${esc(r.id)}">
+                  + ${esc(r.name.slice(0, 24))}${r.name.length > 24 ? '…' : ''} <span class="muted num">${r.kcal}</span>
+                </button>`
+              )
+              .join('')}
+          </div>
+        </div>`
+      : ''
+  }
+
+  <div class="card">
+    <div class="row-between" style="margin-bottom:8px">
+      <div class="card-title" style="margin:0">Today (${today})</div>
+      <span class="muted num">${todayMeals.length} meals</span>
+    </div>
+    ${
+      todayMeals.length === 0
+        ? `<p class="muted" style="margin:6px 0">No meals logged yet today. Snap a photo or type above.</p>`
+        : `<div class="meal-list">
+            ${todayMeals
+              .map(
+                (m) => `<button type="button" class="meal-row" data-edit-meal="${esc(m.id)}">
+                  <div class="meal-meta">
+                    <span class="meal-name">${esc(m.name)}</span>
+                    <span class="muted num">${esc(m.time)} · P ${m.proteinG}g · F ${m.fatG}g · C ${m.carbsG}g · ${esc(m.source)}</span>
+                  </div>
+                  <strong class="num">${m.kcal} kcal</strong>
+                </button>`
+              )
+              .join('')}
+          </div>`
+    }
+  </div>`;
+}
+
+function renderWeeklyTab(): string {
+  const days: Array<{ date: string; label: string; kcal: number; p: number; f: number; c: number }> = [];
+  const now = new Date();
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(now);
+    d.setDate(now.getDate() - i);
+    const ds = todayDateStr(d);
+    const dayMeals = state.meals.filter((m) => m.date === ds);
+    const t = sumMealTotals(dayMeals);
+    days.push({
+      date: ds,
+      label: d.toLocaleDateString(undefined, { weekday: 'short' }),
+      kcal: t.kcal,
+      p: t.proteinG,
+      f: t.fatG,
+      c: t.carbsG,
+    });
+  }
+  const activeDays = days.filter((d) => d.kcal > 0);
+  const avgKcal = activeDays.length
+    ? Math.round(activeDays.reduce((s, d) => s + d.kcal, 0) / activeDays.length)
+    : 0;
+  const maxVal = Math.max(state.profile.targetKcal * 1.2, ...days.map((d) => d.kcal), 1600);
+  const targetY = 120 - (state.profile.targetKcal / maxVal) * 100;
+
+  return `<div class="card">
+    <div class="row-between" style="margin-bottom:8px">
+      <div class="card-title" style="margin:0">Last 7 Days</div>
+      <span class="muted num">Avg ${avgKcal} / ${state.profile.targetKcal} kcal</span>
+    </div>
+    <svg viewBox="0 0 320 150" width="100%" style="overflow:visible">
+      <line x1="0" y1="${targetY}" x2="320" y2="${targetY}" stroke="var(--muted)" stroke-dasharray="4 4" stroke-width="1"/>
+      ${days
+        .map((d, idx) => {
+          const h = Math.max(2, (d.kcal / maxVal) * 100);
+          const x = idx * 45 + 10;
+          const y = 120 - h;
+          const over = d.kcal > state.profile.targetKcal;
+          const fill = d.kcal === 0 ? 'var(--surface-2)' : over ? 'var(--danger)' : 'var(--accent)';
+          return `<g>
+            <rect x="${x}" y="${y}" width="26" height="${h}" rx="5" fill="${fill}" />
+            <text x="${x + 13}" y="138" text-anchor="middle" fill="var(--muted)" font-size="11">${esc(d.label)}</text>
+            <text x="${x + 13}" y="${Math.max(10, y - 4)}" text-anchor="middle" fill="var(--text)" font-size="10">${d.kcal || ''}</text>
+          </g>`;
+        })
+        .join('')}
+    </svg>
+  </div>
+  <div class="card">
+    <div class="card-title">Daily Breakdown</div>
+    <div class="meal-list">
+      ${days
+        .slice()
+        .reverse()
+        .map(
+          (d) => `<div class="meal-row" style="cursor:default">
+            <div class="meal-meta">
+              <span class="meal-name num">${esc(d.date)} (${esc(d.label)})</span>
+              <span class="muted num">P ${round1(d.p)}g · F ${round1(d.f)}g · C ${round1(d.c)}g</span>
+            </div>
+            <strong class="num" style="color:${d.kcal > state.profile.targetKcal ? 'var(--danger)' : 'var(--text)'}">${d.kcal} kcal</strong>
+          </div>`
+        )
+        .join('')}
+    </div>
+  </div>`;
+}
+
+function renderHistoryTab(): string {
+  const byDate = new Map<string, MealEntry[]>();
+  for (const m of state.meals) {
+    const arr = byDate.get(m.date) ?? [];
+    arr.push(m);
+    byDate.set(m.date, arr);
+  }
+  const dates = Array.from(byDate.keys()).sort((a, b) => b.localeCompare(a));
+
+  return `<div class="card">
+    <div class="row-between">
+      <div>
+        <div class="card-title" style="margin-bottom:2px">Hot History (0–30 Days)</div>
+        <span class="muted num">${state.meals.length} entries stored locally in IndexedDB</span>
+      </div>
+      <button type="button" id="btn-export-30d-csv" class="secondary small">Export .csv</button>
+    </div>
+  </div>
+  ${
+    dates.length === 0
+      ? `<div class="card"><p class="muted" style="margin:0">No meal history yet.</p></div>`
+      : dates
+          .map((d) => {
+            const list = byDate.get(d)!;
+            const tot = sumMealTotals(list);
+            return `<div class="card">
+              <div class="row-between" style="margin-bottom:8px">
+                <strong class="num">${esc(d)}</strong>
+                <span class="muted num">${tot.kcal} kcal · P ${tot.proteinG} · F ${tot.fatG} · C ${tot.carbsG}</span>
+              </div>
+              <div class="meal-list">
+                ${list
+                  .map(
+                    (m) => `<button type="button" class="meal-row" data-edit-meal="${esc(m.id)}">
+                      <div class="meal-meta">
+                        <span class="meal-name">${esc(m.name)}</span>
+                        <span class="muted num">${esc(m.time)} · P ${m.proteinG}g · F ${m.fatG}g · C ${m.carbsG}g</span>
+                      </div>
+                      <strong class="num">${m.kcal}</strong>
+                    </button>`
+                  )
+                  .join('')}
+              </div>
+            </div>`;
+          })
+          .join('')
+  }
+  <div class="card">
+    <div class="row-between" style="margin-bottom:8px">
+      <div class="card-title" style="margin:0">&gt;30 Days Archive (.csv on Gist)</div>
+      <button type="button" id="btn-load-months" class="secondary small">${state.archiveLoading ? 'Loading…' : 'Check Months'}</button>
+    </div>
+    ${
+      !state.settings.githubToken || !state.settings.gistId
+        ? `<p class="muted" style="margin:0">Connect your Private GitHub Gist in Settings to archive &amp; browse &gt;30-day CSV months.</p>`
+        : state.archiveMonths.length === 0
+          ? `<p class="muted" style="margin:0">Tap "Check Months" to list archived YYYY-MM.csv files.</p>`
+          : `<div class="chips" style="margin-bottom:10px">
+              ${state.archiveMonths
+                .map(
+                  (m) => `<button type="button" class="chip ${state.selectedArchiveMonth === m ? 'active' : ''}" data-archive-month="${esc(m)}">${esc(m)}.csv</button>`
+                )
+                .join('')}
+            </div>`
+    }
+    ${
+      state.selectedArchiveMonth
+        ? `<div class="row-between" style="margin-bottom:8px">
+            <span class="muted num">${esc(state.selectedArchiveMonth)}: ${state.archiveMeals.length} rows</span>
+            <button type="button" id="btn-download-archive-csv" class="secondary small">Download CSV</button>
+          </div>
+          <div class="meal-list">
+            ${state.archiveMeals
+              .slice(0, 60)
+              .map(
+                (m) => `<div class="meal-row" style="cursor:default">
+                  <div class="meal-meta">
+                    <span class="meal-name">${esc(m.name)}</span>
+                    <span class="muted num">${esc(m.date)} ${esc(m.time)}</span>
+                  </div>
+                  <strong class="num">${m.kcal} kcal</strong>
+                </div>`
+              )
+              .join('')}
+          </div>`
+        : ''
+    }
+  </div>`;
+}
+
+function renderSettingsTab(): string {
+  const p = state.profile;
+  const s = state.settings;
+  return `<div class="card">
+    <div class="card-title">Goal &amp; Daily Targets (0 AI)</div>
+    <div class="chips" style="margin-bottom:10px">
+      ${(['cut', 'maintain', 'bulk'] as GoalMode[])
+        .map(
+          (g) => `<button type="button" class="chip ${p.goal === g ? 'active' : ''}" data-set-goal="${g}">
+            ${g === 'cut' ? 'Cut (-500)' : g === 'maintain' ? 'Maintain' : 'Bulk (+300)'}
+          </button>`
+        )
+        .join('')}
+    </div>
+    <div class="grid-4" style="margin-bottom:10px">
+      <div class="field"><label>kcal</label><input id="set-kcal" type="number" value="${p.targetKcal}" /></div>
+      <div class="field"><label>Protein</label><input id="set-p" type="number" value="${p.targetProteinG}" /></div>
+      <div class="field"><label>Fat</label><input id="set-f" type="number" value="${p.targetFatG}" /></div>
+      <div class="field"><label>Carbs</label><input id="set-c" type="number" value="${p.targetCarbsG}" /></div>
+    </div>
+    <button type="button" id="btn-save-targets" class="primary small">Save Targets</button>
+  </div>
+
+  <div class="card">
+    <div class="card-title">AI Keys (Device Local Only)</div>
+    <div class="field" style="margin-bottom:8px">
+      <label>Groq API Key (Free Primary Vision &amp; Text)</label>
+      <input id="set-groq-key" type="password" value="${esc(s.groqKey)}" placeholder="gsk_..." />
+    </div>
+    <div class="switch-row">
+      <div>
+        <div style="font-weight:600;font-size:14px">Allow Paid Fallback (SiliconFlow)</div>
+        <div class="muted">Triggers ONLY if Groq fails or rate-limits</div>
+      </div>
+      <input id="set-paid-fallback" type="checkbox" ${s.allowPaidFallback ? 'checked' : ''} />
+    </div>
+    <div class="field" style="margin-bottom:8px">
+      <label>SiliconFlow API Key</label>
+      <input id="set-sf-key" type="password" value="${esc(s.siliconflowKey)}" placeholder="sk-..." />
+    </div>
+    <div class="grid-2" style="margin-bottom:10px">
+      <div class="field"><label>SiliconFlow URL</label><input id="set-sf-url" type="url" value="${esc(s.siliconflowUrl)}" /></div>
+      <div class="field"><label>SiliconFlow Model</label><input id="set-sf-model" type="text" value="${esc(s.siliconflowModel)}" /></div>
+    </div>
+    <button type="button" id="btn-save-keys" class="primary small">Save AI Settings</button>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Private GitHub Gist (&gt;30d CSV &amp; Phone Backup)</div>
+    <div class="field" style="margin-bottom:8px">
+      <label>GitHub Classic PAT (scope: <code>gist</code> only)</label>
+      <input id="set-gh-token" type="password" value="${esc(s.githubToken)}" placeholder="ghp_..." />
+    </div>
+    <div class="field" style="margin-bottom:10px">
+      <label>Private Gist ID</label>
+      <input id="set-gist-id" type="text" value="${esc(s.gistId)}" placeholder="Auto-filled when you click Create Private Gist" />
+    </div>
+    <div class="chips" style="margin-bottom:8px">
+      <button type="button" id="btn-create-gist" class="secondary small">Create Private Gist</button>
+      <button type="button" id="btn-sync-gist" class="primary small">Sync Now</button>
+      <button type="button" id="btn-restore-gist" class="secondary small">Restore</button>
+      <button type="button" id="btn-export-json" class="secondary small">Export JSON</button>
+    </div>
+    ${state.syncStatus ? `<div class="muted">${esc(state.syncStatus)}</div>` : ''}
+  </div>`;
+}
+
+function renderPhotoModal(): string {
+  return `<div class="modal-backdrop" id="modal-backdrop">
+    <div class="modal-sheet">
+      <div class="row-between" style="margin-bottom:10px">
+        <strong>Scan Meal Photo (0 Bytes Saved)</strong>
+        <button type="button" id="btn-close-modal" class="secondary small">Close</button>
+      </div>
+      <p class="muted" style="margin-top:0">Image stays in temporary RAM only during analysis and is wiped immediately.</p>
+      <div class="field" style="margin-bottom:10px">
+        <label>1. Take Photo or Upload from iPhone Library</label>
+        <input id="photo-file-input" type="file" accept="image/*" />
+      </div>
+      <div class="field" style="margin-bottom:10px">
+        <label>2. Or Paste Image / Website Image URL</label>
+        <input id="photo-url-input" type="url" placeholder="Paste Safari image or https://... image URL" />
+      </div>
+      <div class="field" style="margin-bottom:12px">
+        <label>Optional Note (helps accuracy while cutting)</label>
+        <input id="photo-hint-input" type="text" placeholder="e.g. left half soup, no mayo, extra oil" />
+      </div>
+      ${state.photoStatus ? `<div class="banner warn">${esc(state.photoStatus)}</div>` : ''}
+      <button type="button" id="btn-scan-url" class="primary" style="width:100%" ${state.photoBusy ? 'disabled' : ''}>
+        ${state.photoBusy ? 'Scanning…' : 'Scan Pasted Image / URL'}
+      </button>
+    </div>
+  </div>`;
+}
+
+function renderConfirmModal(): string {
+  const d = state.draft;
+  if (!d) return '';
+  const baseTotals = getTodayTotals(d.editingId);
+  const warn = evaluateBudgetWarnings(
+    baseTotals,
+    { kcal: d.kcal, proteinG: d.proteinG, fatG: d.fatG, carbsG: d.carbsG },
+    state.profile
+  );
+
+  return `<div class="modal-backdrop" id="modal-backdrop">
+    <div class="modal-sheet">
+      <div class="row-between" style="margin-bottom:10px">
+        <strong>${d.editingId ? 'Edit &amp; Re-calculate Meal' : 'Confirm Meal'}</strong>
+        <button type="button" id="btn-close-modal" class="secondary small">Cancel</button>
+      </div>
+
+      ${d.note ? `<div class="banner warn">${esc(d.note)}</div>` : ''}
+      ${warn.level !== 'ok' ? `<div class="banner ${warn.level}">${esc(warn.messages.join(' · '))}</div>` : ''}
+
+      <div class="field" style="margin-bottom:10px">
+        <label>Meal Phrase (edit &amp; tap Re-calculate, e.g. "ramen plus seaweed")</label>
+        <div class="omni-row">
+          <input id="draft-query" type="text" value="${esc(d.queryText)}" />
+          <button type="button" id="btn-recalc" class="secondary" ${d.busy ? 'disabled' : ''}>${d.busy ? '…' : 'Re-calculate'}</button>
+        </div>
+      </div>
+
+      ${
+        d.items.length > 0
+          ? `<div style="margin-bottom:10px">
+              <div class="muted" style="margin-bottom:4px">Items (tap chooser to swap variant/style)</div>
+              ${d.items
+                .map(
+                  (item, idx) => `<div class="sub-item-card">
+                    <div class="row-between" style="margin-bottom:6px">
+                      <select data-sub-select="${idx}" style="flex:1;min-height:38px;padding:6px 8px;font-size:13px">
+                        ${item.candidates
+                          .map(
+                            (c) => `<option value="${esc(c.id)}" ${c.id === item.selected.id ? 'selected' : ''}>
+                              ${esc(c.name)} (${c.kcal} kcal)
+                            </option>`
+                          )
+                          .join('')}
+                      </select>
+                      <button type="button" class="danger small" data-sub-del="${idx}" title="Remove item">×</button>
+                    </div>
+                    <div class="row-between">
+                      <span class="muted num">P ${round1(item.selected.proteinG * item.qty)} · F ${round1(item.selected.fatG * item.qty)} · C ${round1(item.selected.carbsG * item.qty)}</span>
+                      <div style="display:flex;align-items:center;gap:6px">
+                        <button type="button" class="secondary small" data-sub-qty="${idx}" data-delta="-0.5">-</button>
+                        <span class="num">${item.qty}x</span>
+                        <button type="button" class="secondary small" data-sub-qty="${idx}" data-delta="0.5">+</button>
+                      </div>
+                    </div>
+                  </div>`
+                )
+                .join('')}
+            </div>`
+          : ''
+      }
+
+      <div class="field" style="margin-bottom:10px">
+        <label>Portion Multiplier</label>
+        <div class="chips">
+          ${[0.5, 0.75, 1, 1.25, 1.5, 2]
+            .map(
+              (m) => `<button type="button" class="chip ${d.multiplier === m ? 'active' : ''}" data-mult="${m}">${m}x</button>`
+            )
+            .join('')}
+        </div>
+      </div>
+
+      <div class="field" style="margin-bottom:8px">
+        <label>Saved Meal Name</label>
+        <input id="draft-name" type="text" value="${esc(d.name)}" />
+      </div>
+
+      <div class="grid-4" style="margin-bottom:12px">
+        <div class="field"><label>kcal</label><input id="draft-kcal" type="number" value="${d.kcal}" /></div>
+        <div class="field"><label>Protein</label><input id="draft-p" type="number" step="0.1" value="${d.proteinG}" /></div>
+        <div class="field"><label>Fat</label><input id="draft-f" type="number" step="0.1" value="${d.fatG}" /></div>
+        <div class="field"><label>Carbs</label><input id="draft-c" type="number" step="0.1" value="${d.carbsG}" /></div>
+      </div>
+
+      <div class="omni-row">
+        ${d.editingId ? `<button type="button" id="btn-delete-meal" class="danger">Delete</button>` : ''}
+        <button type="button" id="btn-save-meal" class="primary" style="flex:1">Save Meal</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function render() {
+  if (!state.profile.onboarded) {
+    appEl.innerHTML = renderOnboarding();
+    wireOnboarding();
+    return;
+  }
+
+  const content =
+    state.tab === 'today'
+      ? renderTodayTab()
+      : state.tab === 'weekly'
+        ? renderWeeklyTab()
+        : state.tab === 'history'
+          ? renderHistoryTab()
+          : renderSettingsTab();
+
+  appEl.innerHTML = `<div class="app-shell">
+    <div class="header">
+      <h1>CalTrack</h1>
+      <span class="badge ${state.profile.goal === 'cut' ? 'cut' : ''}">
+        ${state.profile.goal === 'cut' ? 'Cutting' : state.profile.goal === 'maintain' ? 'Maintain' : 'Bulk'} · ${state.profile.targetKcal} kcal
+      </span>
+    </div>
+    ${
+      state.settings.gistAuthError
+        ? `<div class="banner over">GitHub Gist token expired/invalid (HTTP 401). Update PAT in Settings.</div>`
+        : ''
+    }
+    ${content}
+  </div>
+  <nav class="tab-bar">
+    ${(
+      [
+        ['today', 'Today'],
+        ['weekly', 'Weekly'],
+        ['history', 'History'],
+        ['settings', 'Settings'],
+      ] as Array<[Tab, string]>
+    )
+      .map(
+        ([t, label]) => `<button type="button" class="tab-btn ${state.tab === t ? 'active' : ''}" data-tab="${t}">${label}</button>`
+      )
+      .join('')}
+  </nav>
+  ${state.modal === 'photo' ? renderPhotoModal() : state.modal === 'confirm' ? renderConfirmModal() : ''}`;
+
+  wireAppEvents();
+}
+
+function wireOnboarding() {
+  const recalcOb = () => {
+    const age = Number((document.getElementById('ob-age') as HTMLInputElement).value) || 27;
+    const sex = (document.getElementById('ob-sex') as HTMLSelectElement).value as 'male' | 'female';
+    const heightCm = Number((document.getElementById('ob-height') as HTMLInputElement).value) || 170;
+    const weightKg = Number((document.getElementById('ob-weight') as HTMLInputElement).value) || 70;
+    const activity = Number((document.getElementById('ob-activity') as HTMLSelectElement).value) || 1.55;
+    const targets = computeTargets({
+      age,
+      sex,
+      heightCm,
+      weightKg,
+      activity,
+      goal: state.profile.goal,
+    });
+    state.profile = { ...state.profile, age, sex, heightCm, weightKg, activity, ...targets };
+    render();
+  };
+
+  appEl.querySelectorAll<HTMLButtonElement>('[data-ob-goal]').forEach((btn) => {
+    btn.onclick = () => {
+      state.profile.goal = btn.dataset.obGoal as GoalMode;
+      recalcOb();
+    };
+  });
+  ['ob-age', 'ob-sex', 'ob-height', 'ob-weight', 'ob-activity'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('change', recalcOb);
+  });
+
+  document.getElementById('ob-start')?.addEventListener('click', () => {
+    state.profile.targetKcal = Number((document.getElementById('ob-kcal') as HTMLInputElement).value) || state.profile.targetKcal;
+    state.profile.targetProteinG = Number((document.getElementById('ob-p') as HTMLInputElement).value) || state.profile.targetProteinG;
+    state.profile.targetFatG = Number((document.getElementById('ob-f') as HTMLInputElement).value) || state.profile.targetFatG;
+    state.profile.targetCarbsG = Number((document.getElementById('ob-c') as HTMLInputElement).value) || state.profile.targetCarbsG;
+    state.profile.onboarded = true;
+    saveProfile(state.profile);
+    render();
+  });
+}
+
+function wireAppEvents() {
+  appEl.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+    btn.onclick = () => {
+      state.tab = btn.dataset.tab as Tab;
+      render();
+    };
+  });
+
+  // Today tab
+  const omniInput = document.getElementById('omni-input') as HTMLInputElement | null;
+  if (omniInput) {
+    omniInput.oninput = () => {
+      state.omniText = omniInput.value;
+      updateSuggestionsDom();
+    };
+    omniInput.onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        void handleAnalyzeTyped(state.omniText);
+      }
+    };
+    wireSuggestionButtons(appEl);
+  }
+
+  document.getElementById('btn-analyze')?.addEventListener('click', () => {
+    void handleAnalyzeTyped(state.omniText);
+  });
+
+  document.getElementById('btn-open-photo')?.addEventListener('click', () => {
+    state.photoStatus = '';
+    state.modal = 'photo';
+    render();
+  });
+
+  appEl.querySelectorAll<HTMLButtonElement>('[data-recent-id]').forEach((btn) => {
+    btn.onclick = () => {
+      const m = state.meals.find((x) => x.id === btn.dataset.recentId);
+      if (!m) return;
+      openEditMeal({ ...m, id: '' });
+      if (state.draft) {
+        state.draft.editingId = null;
+        state.draft.date = todayDateStr();
+        state.draft.time = currentTimeStr();
+      }
+      render();
+    };
+  });
+
+  appEl.querySelectorAll<HTMLButtonElement>('[data-edit-meal]').forEach((btn) => {
+    btn.onclick = () => {
+      const m = state.meals.find((x) => x.id === btn.dataset.editMeal);
+      if (m) openEditMeal(m);
+    };
+  });
+
+  // History tab
+  document.getElementById('btn-export-30d-csv')?.addEventListener('click', () => {
+    downloadTextFile(`caltrack-${todayDateStr()}.csv`, serializeMealsCsv(state.meals));
+  });
+
+  document.getElementById('btn-load-months')?.addEventListener('click', async () => {
+    if (!state.settings.githubToken || !state.settings.gistId) return;
+    state.archiveLoading = true;
+    render();
+    try {
+      state.archiveMonths = await listGistArchiveMonths(
+        state.settings.gistId,
+        state.settings.githubToken
+      );
+      state.settings.gistAuthError = false;
+      saveSettings(state.settings);
+    } catch (err) {
+      const e = err as Error & { authError?: boolean };
+      if (e.authError) state.settings.gistAuthError = true;
+      state.syncStatus = e.message;
+    } finally {
+      state.archiveLoading = false;
+      render();
+    }
+  });
+
+  appEl.querySelectorAll<HTMLButtonElement>('[data-archive-month]').forEach((btn) => {
+    btn.onclick = async () => {
+      const month = btn.dataset.archiveMonth!;
+      state.archiveLoading = true;
+      render();
+      try {
+        const res = await fetchArchiveMonthFromGist(
+          state.settings.gistId,
+          state.settings.githubToken,
+          month
+        );
+        state.selectedArchiveMonth = month;
+        state.archiveMeals = res.meals;
+        state.archiveCsv = res.rawCsv;
+      } finally {
+        state.archiveLoading = false;
+        render();
+      }
+    };
+  });
+
+  document.getElementById('btn-download-archive-csv')?.addEventListener('click', () => {
+    if (!state.archiveCsv) return;
+    downloadTextFile(`${state.selectedArchiveMonth}.csv`, state.archiveCsv);
+  });
+
+  // Settings tab
+  appEl.querySelectorAll<HTMLButtonElement>('[data-set-goal]').forEach((btn) => {
+    btn.onclick = () => {
+      const goal = btn.dataset.setGoal as GoalMode;
+      const targets = computeTargets({ ...state.profile, goal });
+      state.profile = { ...state.profile, goal, ...targets };
+      saveProfile(state.profile);
+      render();
+    };
+  });
+
+  document.getElementById('btn-save-targets')?.addEventListener('click', () => {
+    state.profile.targetKcal = Number((document.getElementById('set-kcal') as HTMLInputElement).value) || state.profile.targetKcal;
+    state.profile.targetProteinG = Number((document.getElementById('set-p') as HTMLInputElement).value) || state.profile.targetProteinG;
+    state.profile.targetFatG = Number((document.getElementById('set-f') as HTMLInputElement).value) || state.profile.targetFatG;
+    state.profile.targetCarbsG = Number((document.getElementById('set-c') as HTMLInputElement).value) || state.profile.targetCarbsG;
+    state.profile.manualOverride = true;
+    saveProfile(state.profile);
+    render();
+  });
+
+  document.getElementById('btn-save-keys')?.addEventListener('click', () => {
+    state.settings.groqKey = (document.getElementById('set-groq-key') as HTMLInputElement).value.trim();
+    state.settings.allowPaidFallback = (document.getElementById('set-paid-fallback') as HTMLInputElement).checked;
+    state.settings.siliconflowKey = (document.getElementById('set-sf-key') as HTMLInputElement).value.trim();
+    state.settings.siliconflowUrl = (document.getElementById('set-sf-url') as HTMLInputElement).value.trim();
+    state.settings.siliconflowModel = (document.getElementById('set-sf-model') as HTMLInputElement).value.trim();
+    saveSettings(state.settings);
+    state.syncStatus = 'AI settings saved on device.';
+    render();
+  });
+
+  const readGistInputs = () => {
+    state.settings.githubToken = (document.getElementById('set-gh-token') as HTMLInputElement).value.trim();
+    state.settings.gistId = (document.getElementById('set-gist-id') as HTMLInputElement).value.trim();
+    saveSettings(state.settings);
+  };
+
+  document.getElementById('btn-create-gist')?.addEventListener('click', async () => {
+    readGistInputs();
+    if (!state.settings.githubToken) {
+      state.syncStatus = 'Enter a GitHub PAT with gist scope first.';
+      render();
+      return;
+    }
+    try {
+      const id = await createPrivateGist(state.settings.githubToken, {
+        profile: state.profile,
+        meals: state.meals,
+        cache: state.cache,
+      });
+      state.settings.gistId = id;
+      state.settings.gistAuthError = false;
+      saveSettings(state.settings);
+      state.syncStatus = `Created Private Gist ${id}`;
+    } catch (err) {
+      state.syncStatus = err instanceof Error ? err.message : 'Failed to create Gist';
+    }
+    render();
+  });
+
+  document.getElementById('btn-sync-gist')?.addEventListener('click', () => {
+    readGistInputs();
+    void runBackgroundSync();
+  });
+
+  document.getElementById('btn-restore-gist')?.addEventListener('click', async () => {
+    readGistInputs();
+    try {
+      const restored = await restoreFromGist(state.settings.gistId, state.settings.githubToken);
+      if (restored.profile) state.profile = restored.profile;
+      state.meals = restored.meals;
+      state.cache = restored.cache;
+      state.settings.gistAuthError = false;
+      saveSettings(state.settings);
+      state.syncStatus = `Restored ${restored.meals.length} meals from Gist.`;
+    } catch (err) {
+      state.syncStatus = err instanceof Error ? err.message : 'Restore failed';
+    }
+    render();
+  });
+
+  document.getElementById('btn-export-json')?.addEventListener('click', () => {
+    downloadTextFile(
+      `caltrack-backup-${todayDateStr()}.json`,
+      JSON.stringify({ profile: state.profile, meals: state.meals, cache: state.cache }, null, 2),
+      'application/json'
+    );
+  });
+
+  // Modals
+  document.getElementById('btn-close-modal')?.addEventListener('click', () => {
+    state.modal = 'none';
+    state.draft = null;
+    render();
+  });
+
+  if (state.modal === 'photo') wirePhotoModal();
+  if (state.modal === 'confirm') wireConfirmModal();
+}
+
+function wirePhotoModal() {
+  const runPhotoScan = async (imageSource: { file?: Blob; url?: string }) => {
+    const hint = (document.getElementById('photo-hint-input') as HTMLInputElement | null)?.value ?? '';
+    state.photoBusy = true;
+    state.photoStatus = '';
+    render();
+    let tempImage: string | undefined;
+    try {
+      if (imageSource.file) {
+        tempImage = await compressPhotoInRam(imageSource.file);
+      } else if (imageSource.url) {
+        const res = await tryCompressImageUrlInRam(imageSource.url);
+        tempImage = res.dataUrl ?? res.directUrl;
+      }
+      if (!tempImage) throw new Error('No image provided');
+
+      const aiRes = await analyzeWithAiWaterfall({
+        imageUrlOrData: tempImage,
+        photoHint: hint,
+        settings: state.settings,
+      });
+      for (const item of aiRes.items) void learnCacheItem(item.selected);
+      openConfirmFromResolved({
+        editingId: null,
+        queryText: hint ? `${aiRes.mealName} (${hint})` : aiRes.mealName,
+        name: aiRes.mealName,
+        source: aiRes.source,
+        items: aiRes.items,
+      });
+    } catch (err) {
+      state.photoStatus = err instanceof Error ? err.message : 'Photo scan failed';
+      render();
+    } finally {
+      tempImage = undefined; // Zero bytes retained
+      state.photoBusy = false;
+    }
+  };
+
+  document.getElementById('photo-file-input')?.addEventListener('change', (e) => {
+    const file = (e.target as HTMLInputElement).files?.[0];
+    if (file) void runPhotoScan({ file });
+  });
+
+  document.getElementById('photo-url-input')?.addEventListener('paste', (e) => {
+    const items = (e as ClipboardEvent).clipboardData?.items;
+    if (!items) return;
+    for (const item of items) {
+      if (item.type.startsWith('image/')) {
+        const blob = item.getAsFile();
+        if (blob) {
+          e.preventDefault();
+          void runPhotoScan({ file: blob });
+          return;
+        }
+      }
+    }
+  });
+
+  document.getElementById('btn-scan-url')?.addEventListener('click', () => {
+    const url = (document.getElementById('photo-url-input') as HTMLInputElement | null)?.value.trim();
+    if (!url) {
+      state.photoStatus = 'Pick a photo file or paste an image URL first.';
+      render();
+      return;
+    }
+    void runPhotoScan({ url });
+  });
+}
+
+function wireConfirmModal() {
+  const d = state.draft;
+  if (!d) return;
+
+  document.getElementById('btn-recalc')?.addEventListener('click', () => {
+    const q = (document.getElementById('draft-query') as HTMLInputElement).value;
+    d.queryText = q;
+    void handleAnalyzeTyped(q, d.editingId);
+  });
+
+  appEl.querySelectorAll<HTMLSelectElement>('[data-sub-select]').forEach((sel) => {
+    sel.onchange = () => {
+      const idx = Number(sel.dataset.subSelect);
+      const item = d.items[idx];
+      const next = item?.candidates.find((c) => c.id === sel.value);
+      if (!item || !next) return;
+      item.selected = next;
+      recalcDraftMacrosFromItems();
+      render();
+    };
+  });
+
+  appEl.querySelectorAll<HTMLButtonElement>('[data-sub-qty]').forEach((btn) => {
+    btn.onclick = () => {
+      const idx = Number(btn.dataset.subQty);
+      const delta = Number(btn.dataset.delta);
+      const item = d.items[idx];
+      if (!item) return;
+      item.qty = Math.max(0.5, round1(item.qty + delta));
+      recalcDraftMacrosFromItems();
+      render();
+    };
+  });
+
+  appEl.querySelectorAll<HTMLButtonElement>('[data-sub-del]').forEach((btn) => {
+    btn.onclick = () => {
+      const idx = Number(btn.dataset.subDel);
+      d.items.splice(idx, 1);
+      recalcDraftMacrosFromItems();
+      render();
+    };
+  });
+
+  appEl.querySelectorAll<HTMLButtonElement>('[data-mult]').forEach((btn) => {
+    btn.onclick = () => {
+      d.multiplier = Number(btn.dataset.mult) || 1;
+      recalcDraftMacrosFromItems();
+      render();
+    };
+  });
+
+  document.getElementById('btn-delete-meal')?.addEventListener('click', async () => {
+    if (!d.editingId) return;
+    await deleteMealById(d.editingId);
+    state.meals = state.meals.filter((m) => m.id !== d.editingId);
+    state.modal = 'none';
+    state.draft = null;
+    render();
+    void runBackgroundSync();
+  });
+
+  document.getElementById('btn-save-meal')?.addEventListener('click', async () => {
+    const name = (document.getElementById('draft-name') as HTMLInputElement).value.trim() || d.name;
+    const kcal = Math.max(0, Math.round(Number((document.getElementById('draft-kcal') as HTMLInputElement).value) || 0));
+    const proteinG = Math.max(0, round1(Number((document.getElementById('draft-p') as HTMLInputElement).value) || 0));
+    const fatG = Math.max(0, round1(Number((document.getElementById('draft-f') as HTMLInputElement).value) || 0));
+    const carbsG = Math.max(0, round1(Number((document.getElementById('draft-c') as HTMLInputElement).value) || 0));
+    const queryText = (document.getElementById('draft-query') as HTMLInputElement).value.trim();
+
+    const meal: MealEntry = {
+      id: d.editingId ?? `meal-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      date: d.date,
+      time: d.time,
+      name,
+      rawQuery: queryText || name,
+      source: d.source,
+      multiplier: d.multiplier,
+      kcal,
+      proteinG,
+      fatG,
+      carbsG,
+      items: d.items,
+    };
+
+    await upsertMeal(meal);
+    const idx = state.meals.findIndex((m) => m.id === meal.id);
+    if (idx >= 0) state.meals[idx] = meal;
+    else state.meals.unshift(meal);
+
+    state.omniText = '';
+    state.modal = 'none';
+    state.draft = null;
+    render();
+    void runBackgroundSync();
+  });
+}
+
+async function boot() {
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('./sw.js').catch(() => undefined);
+  }
+  void requestPersistentStorage();
+
+  const [meals, cache] = await Promise.all([loadMeals(), loadFoodCache()]);
+  state.meals = meals;
+  state.cache = cache;
+  render();
+
+  // Lazy-load compacted 7,795-food international DB
+  fetch('./tempo-compact.json')
+    .then((r) => (r.ok ? r.json() : []))
+    .then((tuples: CompactFoodTuple[]) => {
+      state.tempoTuples = tuples;
+      if (state.omniText.trim().length >= 2) updateSuggestionsDom();
+    })
+    .catch(() => undefined);
+
+  if (state.settings.githubToken && state.settings.gistId) {
+    void runBackgroundSync();
+  }
+}
+
+void boot();

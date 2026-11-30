@@ -1,0 +1,544 @@
+import { PRESET_FOODS, type PresetFood } from './presets.ts';
+import type {
+  CompactFoodTuple,
+  FoodCandidate,
+  GoalMode,
+  MacroTotals,
+  MealEntry,
+  MealSubItem,
+  UserProfile,
+  WarningStatus,
+} from './types.ts';
+
+export const GOAL_OFFSETS: Record<GoalMode, number> = {
+  cut: -500,
+  maintain: 0,
+  bulk: 300,
+};
+
+export function round1(n: number): number {
+  return Math.round((Number(n) || 0) * 10) / 10;
+}
+
+export function todayDateStr(now = new Date()): string {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function currentTimeStr(now = new Date()): string {
+  return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+}
+
+/** Mifflin-St Jeor TDEE + cutting/bulk offset with a 1,200 kcal floor. */
+export function computeTargets(input: {
+  age: number;
+  sex: 'male' | 'female';
+  heightCm: number;
+  weightKg: number;
+  activity: number;
+  goal: GoalMode;
+}): Pick<UserProfile, 'targetKcal' | 'targetProteinG' | 'targetFatG' | 'targetCarbsG'> {
+  const s = input.sex === 'male' ? 5 : -161;
+  const bmr = 10 * input.weightKg + 6.25 * input.heightCm - 5 * input.age + s;
+  const tdee = bmr * input.activity;
+  const targetKcal = Math.max(1200, Math.round(tdee + GOAL_OFFSETS[input.goal]));
+  const targetProteinG = Math.round(1.8 * input.weightKg);
+  const targetFatG = Math.round((targetKcal * 0.25) / 9);
+  const remainingKcal = Math.max(0, targetKcal - targetProteinG * 4 - targetFatG * 9);
+  const targetCarbsG = Math.round(remainingKcal / 4);
+  return { targetKcal, targetProteinG, targetFatG, targetCarbsG };
+}
+
+export function sumMealTotals(meals: Pick<MealEntry, 'kcal' | 'proteinG' | 'fatG' | 'carbsG'>[]): MacroTotals {
+  return meals.reduce<MacroTotals>(
+    (acc, m) => ({
+      kcal: Math.round(acc.kcal + m.kcal),
+      proteinG: round1(acc.proteinG + m.proteinG),
+      fatG: round1(acc.fatG + m.fatG),
+      carbsG: round1(acc.carbsG + m.carbsG),
+    }),
+    { kcal: 0, proteinG: 0, fatG: 0, carbsG: 0 }
+  );
+}
+
+export function recomputeMealTotals(
+  items: Pick<MealSubItem, 'selected' | 'qty'>[],
+  multiplier = 1
+): MacroTotals {
+  const raw = items.reduce<MacroTotals>(
+    (acc, item) => ({
+      kcal: acc.kcal + item.selected.kcal * item.qty,
+      proteinG: acc.proteinG + item.selected.proteinG * item.qty,
+      fatG: acc.fatG + item.selected.fatG * item.qty,
+      carbsG: acc.carbsG + item.selected.carbsG * item.qty,
+    }),
+    { kcal: 0, proteinG: 0, fatG: 0, carbsG: 0 }
+  );
+  return {
+    kcal: Math.max(0, Math.round(raw.kcal * multiplier)),
+    proteinG: Math.max(0, round1(raw.proteinG * multiplier)),
+    fatG: Math.max(0, round1(raw.fatG * multiplier)),
+    carbsG: Math.max(0, round1(raw.carbsG * multiplier)),
+  };
+}
+
+export function evaluateBudgetWarnings(
+  todayTotals: MacroTotals,
+  pendingTotals: MacroTotals,
+  profile: Pick<UserProfile, 'targetKcal' | 'targetFatG' | 'targetCarbsG'>
+): WarningStatus {
+  const combined: MacroTotals = {
+    kcal: todayTotals.kcal + pendingTotals.kcal,
+    proteinG: todayTotals.proteinG + pendingTotals.proteinG,
+    fatG: todayTotals.fatG + pendingTotals.fatG,
+    carbsG: todayTotals.carbsG + pendingTotals.carbsG,
+  };
+
+  const checks: Array<{ label: string; value: number; target: number; unit: string }> = [
+    { label: 'Calories', value: combined.kcal, target: profile.targetKcal, unit: 'kcal' },
+    { label: 'Fat', value: combined.fatG, target: profile.targetFatG, unit: 'g' },
+    { label: 'Carbs', value: combined.carbsG, target: profile.targetCarbsG, unit: 'g' },
+  ];
+
+  const overMsgs: string[] = [];
+  const warnMsgs: string[] = [];
+
+  for (const c of checks) {
+    if (c.target <= 0) continue;
+    const ratio = c.value / c.target;
+    if (ratio > 1) {
+      overMsgs.push(`${c.label} over by ${round1(c.value - c.target)} ${c.unit}`);
+    } else if (ratio >= 0.9) {
+      warnMsgs.push(`${c.label} at ${Math.round(ratio * 100)}% of daily target`);
+    }
+  }
+
+  if (overMsgs.length > 0) return { level: 'over', messages: overMsgs };
+  if (warnMsgs.length > 0) return { level: 'warn', messages: warnMsgs };
+  return { level: 'ok', messages: [] };
+}
+
+function presetToCandidate(p: PresetFood): FoodCandidate {
+  return {
+    id: p.id,
+    name: p.name,
+    servingLabel: p.servingLabel,
+    kcal: p.kcal,
+    proteinG: p.proteinG,
+    fatG: p.fatG,
+    carbsG: p.carbsG,
+    source: 'preset',
+  };
+}
+
+function normalizeText(s: string): string {
+  return s
+    .toLowerCase()
+    .replace(/['’]/g, '')
+    .replace(/[^a-z0-9\s.-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const TOKEN_SYNONYMS: Record<string, string[]> = {
+  l: ['large', 'oomori'],
+  large: ['l', 'oomori'],
+  m: ['medium', 'regular', 'namimori'],
+  medium: ['m', 'regular'],
+  s: ['small', 'mini'],
+  small: ['s', 'mini'],
+  xl: ['tokumori'],
+  tokumori: ['xl'],
+  mcd: ['mcdonalds'],
+  coke: ['cola', 'coca cola'],
+  eggs: ['egg'],
+};
+
+function scoreTokens(queryTokens: string[], text: string): number {
+  const hay = normalizeText(text);
+  if (!hay) return 0;
+  const hayWords = new Set(hay.split(' '));
+  const matchesTerm = (term: string): boolean =>
+    term.length <= 2 ? hayWords.has(term) : hay.includes(term);
+
+  let score = 0;
+  let matched = 0;
+  for (const qt of queryTokens) {
+    if (matchesTerm(qt)) {
+      matched++;
+      score += qt.length >= 3 ? 12 : 10;
+      continue;
+    }
+    const syns = TOKEN_SYNONYMS[qt];
+    if (syns?.some((s) => matchesTerm(s))) {
+      matched++;
+      score += 8;
+    }
+  }
+  if (matched === 0) return 0;
+  if (matched === queryTokens.length) score += 20;
+  return score;
+}
+
+export function extractLeadingQuantity(part: string): { qty: number; cleanQuery: string } {
+  const trimmed = part.trim();
+  const match = /^(\d+(?:\.\d+)?)\s*x?\s+(.+)$/i.exec(trimmed);
+  if (!match) return { qty: 1, cleanQuery: trimmed };
+  const qty = Number(match[1]);
+  if (!Number.isFinite(qty) || qty <= 0 || qty > 50) return { qty: 1, cleanQuery: trimmed };
+  return { qty, cleanQuery: match[2].trim() };
+}
+
+/**
+ * Tier 1 instant search across local meal cache, curated international presets
+ * (US/ID/JP + ramen archetypes), and compacted tempo-food-db tuples.
+ */
+export function searchLocalFoods(
+  rawQuery: string,
+  cache: FoodCandidate[],
+  tempoTuples: CompactFoodTuple[],
+  limit = 6
+): FoodCandidate[] {
+  const { cleanQuery } = extractLeadingQuantity(rawQuery);
+  const qNorm = normalizeText(cleanQuery);
+  if (!qNorm) return [];
+  const qTokens = qNorm.split(' ').filter(Boolean);
+
+  const scored: Array<{ score: number; candidate: FoodCandidate; group?: string }> = [];
+
+  for (const item of cache) {
+    let score = scoreTokens(qTokens, `${item.name} ${item.servingLabel}`);
+    if (normalizeText(item.name) === qNorm) score += 35;
+    if (score > 0) scored.push({ score: score + 4, candidate: item });
+  }
+
+  for (const preset of PRESET_FOODS) {
+    const searchStr = `${preset.name} ${preset.aliases.join(' ')} ${preset.servingLabel}`;
+    let score = scoreTokens(qTokens, searchStr);
+    if (preset.aliases.some((a) => normalizeText(a) === qNorm)) score += 30;
+    if (score > 0) {
+      scored.push({ score: score + 2, candidate: presetToCandidate(preset), group: preset.archetypeGroup });
+    }
+  }
+
+  // ponytail: linear scan over 7,795 tuples takes ~1.5ms on mobile JS; upgrade to trigram index if >50k items.
+  for (let i = 0; i < tempoTuples.length; i++) {
+    const [name, kcal, proteinG, fatG, carbsG] = tempoTuples[i];
+    const score = scoreTokens(qTokens, name);
+    if (score >= 18) {
+      scored.push({
+        score,
+        candidate: {
+          id: `tempo-${i}`,
+          name,
+          servingLabel: '100g',
+          kcal,
+          proteinG,
+          fatG,
+          carbsG,
+          source: 'tempo',
+        },
+      });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+
+  const results: FoodCandidate[] = [];
+  const seenIds = new Set<string>();
+  for (const entry of scored) {
+    if (seenIds.has(entry.candidate.id)) continue;
+    seenIds.add(entry.candidate.id);
+    results.push(entry.candidate);
+    if (results.length >= limit) break;
+  }
+
+  // Surface archetype siblings (e.g. Tonkotsu/Miso/Left Broth or Coke Zero) for [Change ▾] picker
+  const topGroup = scored[0]?.group;
+  if (topGroup && results.length < limit) {
+    for (const preset of PRESET_FOODS) {
+      if (preset.archetypeGroup === topGroup && !seenIds.has(preset.id)) {
+        seenIds.add(preset.id);
+        results.push(presetToCandidate(preset));
+        if (results.length >= limit) break;
+      }
+    }
+  }
+
+  return results;
+}
+
+const BRAND_TOKENS = new Set(['mcd', 'mcdonalds', 'matsuya', 'sukiya', 'yoshinoya']);
+const FILLER_TOKENS = new Set(['combo', 'set', 'meal', 'the', 'a', 'an']);
+const SIZE_TOKENS = new Set([
+  's',
+  'm',
+  'l',
+  'xl',
+  'small',
+  'medium',
+  'large',
+  'regular',
+  'mini',
+  'oomori',
+  'tokumori',
+  'namimori',
+]);
+
+interface AnchorDef {
+  tokens: string[];
+  sizable: boolean;
+}
+
+const MENU_ANCHORS: AnchorDef[] = [
+  { tokens: ['quarter', 'pounder'], sizable: false },
+  { tokens: ['double', 'cheeseburger'], sizable: false },
+  { tokens: ['filet', 'o', 'fish'], sizable: false },
+  { tokens: ['big', 'mac'], sizable: false },
+  { tokens: ['coke', 'zero'], sizable: true },
+  { tokens: ['coca', 'cola'], sizable: true },
+  { tokens: ['chicken', 'mcnuggets'], sizable: false },
+  { tokens: ['salad', 'chicken'], sizable: false },
+  { tokens: ['chicken', 'breast'], sizable: false },
+  { tokens: ['nasi', 'goreng'], sizable: false },
+  { tokens: ['ayam', 'goreng'], sizable: false },
+  { tokens: ['ayam', 'bakar'], sizable: false },
+  { tokens: ['sate', 'ayam'], sizable: false },
+  { tokens: ['rendang', 'sapi'], sizable: false },
+  { tokens: ['mcchicken'], sizable: false },
+  { tokens: ['cheeseburger'], sizable: false },
+  { tokens: ['nuggets'], sizable: false },
+  { tokens: ['fries'], sizable: true },
+  { tokens: ['coke'], sizable: true },
+  { tokens: ['cola'], sizable: true },
+  { tokens: ['gyudon'], sizable: true },
+  { tokens: ['gyumeshi'], sizable: true },
+  { tokens: ['curry'], sizable: true },
+  { tokens: ['ramen'], sizable: false },
+  { tokens: ['eggs'], sizable: false },
+  { tokens: ['egg'], sizable: false },
+  { tokens: ['seaweed'], sizable: false },
+  { tokens: ['nori'], sizable: false },
+  { tokens: ['chashu'], sizable: false },
+  { tokens: ['rice'], sizable: false },
+  { tokens: ['onigiri'], sizable: false },
+  { tokens: ['indomie'], sizable: false },
+  { tokens: ['rendang'], sizable: false },
+  { tokens: ['bakso'], sizable: false },
+  { tokens: ['tempe'], sizable: false },
+  { tokens: ['tahu'], sizable: false },
+  { tokens: ['cheerios'], sizable: false },
+  { tokens: ['steak'], sizable: false },
+];
+
+function splitNaturalClause(clause: string): string[] {
+  const words = normalizeText(clause).split(' ').filter(Boolean);
+  if (words.length <= 2) return [clause.trim()];
+
+  let brand = '';
+  const body: string[] = [];
+  for (const w of words) {
+    if (!brand && BRAND_TOKENS.has(w)) {
+      brand = w;
+      continue;
+    }
+    if (FILLER_TOKENS.has(w)) continue;
+    body.push(w);
+  }
+
+  interface ParsedChunk {
+    qty?: string;
+    size?: string;
+    anchor: string;
+    sizable: boolean;
+    hadPrefixSize: boolean;
+  }
+
+  const chunks: ParsedChunk[] = [];
+  let pendingQty = '';
+  let pendingSize = '';
+  let i = 0;
+
+  while (i < body.length) {
+    const tok = body[i];
+    if (/^\d+(?:\.\d+)?x?$/.test(tok)) {
+      pendingQty = tok;
+      i++;
+      continue;
+    }
+    if (SIZE_TOKENS.has(tok)) {
+      pendingSize = tok;
+      i++;
+      continue;
+    }
+    const matched = MENU_ANCHORS.find(
+      (a) =>
+        i + a.tokens.length <= body.length &&
+        a.tokens.every((at, offset) => body[i + offset] === at)
+    );
+    if (!matched) {
+      // Unknown phrase: do not mangle natural food descriptions like "homemade chicken soup"
+      return [clause.trim()];
+    }
+    const anchorText = matched.tokens.join(' ');
+    i += matched.tokens.length;
+
+    let size = '';
+    let hadPrefixSize = false;
+    if (matched.sizable && pendingSize) {
+      size = pendingSize;
+      pendingSize = '';
+      hadPrefixSize = true;
+    } else if (matched.sizable && i < body.length && SIZE_TOKENS.has(body[i])) {
+      // Consume trailing size if user didn't use prefix-size earlier, or if at end of phrase
+      const prefixStyleActive = chunks.some((c) => c.hadPrefixSize);
+      if (!prefixStyleActive || i === body.length - 1) {
+        size = body[i];
+        i++;
+      }
+    }
+
+    chunks.push({
+      qty: pendingQty || undefined,
+      size: size || undefined,
+      anchor: anchorText,
+      sizable: matched.sizable,
+      hadPrefixSize,
+    });
+    pendingQty = '';
+    if (!matched.sizable) pendingSize = '';
+  }
+
+  if (chunks.length <= 1) return [clause.trim()];
+
+  return chunks.map((c) => [c.qty, brand, c.anchor, c.size].filter(Boolean).join(' '));
+}
+
+/**
+ * Splits explicit combos ("ramen plus egg", "steak, rice") and natural chain combos
+ * ("mcd big mac combo L fries L coke") into sub-item query strings.
+ */
+export function splitComboQuery(rawQuery: string): string[] {
+  const cleaned = rawQuery.trim();
+  if (!cleaned) return [];
+
+  const explicitParts = cleaned
+    .split(/\s*(?:\+|,|;|\bplus\b|\band\b|\bwith\b)\s*/i)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  const out: string[] = [];
+  for (const part of explicitParts) {
+    out.push(...splitNaturalClause(part));
+  }
+  return out;
+}
+
+const CSV_HEADER = 'id,date,time,name,source,multiplier,kcal,protein_g,fat_g,carbs_g';
+
+function csvEscape(value: string | number): string {
+  const str = String(value);
+  if (/[",\n\r]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+export function serializeMealsCsv(meals: MealEntry[]): string {
+  const lines = [CSV_HEADER];
+  for (const m of meals) {
+    lines.push(
+      [
+        csvEscape(m.id),
+        csvEscape(m.date),
+        csvEscape(m.time),
+        csvEscape(m.name),
+        csvEscape(m.source),
+        csvEscape(m.multiplier),
+        csvEscape(m.kcal),
+        csvEscape(m.proteinG),
+        csvEscape(m.fatG),
+        csvEscape(m.carbsG),
+      ].join(',')
+    );
+  }
+  return lines.join('\n');
+}
+
+function parseCsvRow(line: string): string[] {
+  const fields: string[] = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') {
+          cur += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      fields.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  fields.push(cur);
+  return fields;
+}
+
+export function parseMealsCsv(csv: string): MealEntry[] {
+  const lines = csv.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (lines.length <= 1) return [];
+  const entries: MealEntry[] = [];
+  for (let i = 1; i < lines.length; i++) {
+    const cols = parseCsvRow(lines[i]);
+    if (cols.length < 10) continue;
+    entries.push({
+      id: cols[0],
+      date: cols[1],
+      time: cols[2],
+      name: cols[3],
+      source: cols[4],
+      multiplier: Number(cols[5]) || 1,
+      kcal: Number(cols[6]) || 0,
+      proteinG: Number(cols[7]) || 0,
+      fatG: Number(cols[8]) || 0,
+      carbsG: Number(cols[9]) || 0,
+    });
+  }
+  return entries;
+}
+
+export function partitionMealsBy30Days(
+  meals: MealEntry[],
+  referenceDateStr = todayDateStr()
+): { hot: MealEntry[]; archiveByMonth: Record<string, MealEntry[]> } {
+  const refMs = Date.parse(`${referenceDateStr}T00:00:00Z`);
+  const cutoffMs = refMs - 30 * 24 * 60 * 60 * 1000;
+  const hot: MealEntry[] = [];
+  const archiveByMonth: Record<string, MealEntry[]> = {};
+
+  for (const m of meals) {
+    const mealMs = Date.parse(`${m.date}T00:00:00Z`);
+    if (!Number.isNaN(mealMs) && mealMs < cutoffMs) {
+      const monthKey = m.date.slice(0, 7); // YYYY-MM
+      if (!archiveByMonth[monthKey]) archiveByMonth[monthKey] = [];
+      archiveByMonth[monthKey].push(m);
+    } else {
+      hot.push(m);
+    }
+  }
+
+  return { hot, archiveByMonth };
+}
