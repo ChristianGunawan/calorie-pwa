@@ -233,6 +233,13 @@ export async function handleApiRequest(
       gistConfigured: Boolean(ghToken),
       gistId: authenticated && GIST_ID_RE.test(serverGistId) ? serverGistId : '',
       bindingCount: Object.keys(env).filter((k) => k !== 'ASSETS').length,
+      // Only after unlock: key shape (no secret leak) to debug bad pastes.
+      keyShape: authenticated
+        ? {
+            groq: { len: groqKey.length, okPrefix: groqKey.startsWith('gsk_') },
+            siliconflow: { len: sfKey.length, okPrefix: sfKey.startsWith('sk-') },
+          }
+        : undefined,
     });
   }
 
