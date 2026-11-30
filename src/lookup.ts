@@ -13,10 +13,7 @@ import type {
   MealSubItem,
 } from './types.ts';
 
-export const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
-export const GROQ_MODEL = 'meta-llama/llama-4-scout-17b-16e-instruct';
-export const DEFAULT_SILICONFLOW_URL = 'https://api.siliconflow.com/v1/chat/completions';
-export const DEFAULT_SILICONFLOW_MODEL = 'Qwen/Qwen2.5-VL-7B-Instruct';
+export const AI_PROXY_URL = './api/ai';
 
 export interface AiParsedMeal {
   mealName: string;
@@ -259,57 +256,21 @@ function buildAiMessages(params: { text?: string; imageUrlOrData?: string; photo
   ];
 }
 
-async function callChatCompletion(params: {
-  url: string;
-  apiKey: string;
-  model: string;
-  messages: unknown[];
-  source: 'groq' | 'siliconflow';
-  fetchImpl: typeof fetch;
-}): Promise<AiParsedMeal> {
-  const res = await fetchWithTimeout(
-    params.url,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${params.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: params.model,
-        messages: params.messages,
-        temperature: 0.2,
-        max_tokens: 700,
-      }),
-    },
-    18000,
-    params.fetchImpl
-  );
-
-  if (!res.ok) {
-    const err = new Error(`${params.source} HTTP ${res.status}`) as Error & { status?: number };
-    err.status = res.status;
-    throw err;
-  }
-
-  const payload = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-  const content = payload.choices?.[0]?.message?.content ?? '';
+function parseAiMealContent(content: string, source: 'groq' | 'siliconflow'): AiParsedMeal {
   const parsed = extractJsonObject(content);
   const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
   const items: MealSubItem[] = rawItems.map((raw, idx) => {
     const obj = raw as Record<string, unknown>;
     const name = String(obj.name ?? `Item ${idx + 1}`);
     const cand: FoodCandidate = {
-      id: `${params.source}-${Date.now()}-${idx}`,
+      id: `${source}-${Date.now()}-${idx}`,
       name,
       servingLabel: String(obj.servingLabel ?? '1 serving'),
       kcal: Math.max(0, Math.round(Number(obj.kcal) || 0)),
       proteinG: Math.max(0, round1(Number(obj.proteinG) || 0)),
       fatG: Math.max(0, round1(Number(obj.fatG) || 0)),
       carbsG: Math.max(0, round1(Number(obj.carbsG) || 0)),
-      source: params.source,
+      source,
     };
     return {
       id: `sub-${idx}-${Date.now()}`,
@@ -326,13 +287,13 @@ async function callChatCompletion(params: {
 
   return {
     mealName: String(parsed.mealName ?? items.map((i) => i.selected.name).join(' + ')),
-    source: params.source,
+    source,
     items,
   };
 }
 
 /**
- * Tier 3 (Groq free tier) -> Tier 4 (SiliconFlow paid fallback only if opted-in).
+ * Tier 3/4 via same-origin encrypted Worker proxy (/api/ai). Zero API keys on client.
  */
 export async function analyzeWithAiWaterfall(params: {
   text?: string;
@@ -344,36 +305,39 @@ export async function analyzeWithAiWaterfall(params: {
   const fetchImpl = params.fetchImpl ?? fetch;
   const messages = buildAiMessages(params);
 
-  let groqErr: unknown = null;
-  if (params.settings.groqKey.trim()) {
-    try {
-      return await callChatCompletion({
-        url: GROQ_URL,
-        apiKey: params.settings.groqKey.trim(),
-        model: GROQ_MODEL,
+  const res = await fetchWithTimeout(
+    AI_PROXY_URL,
+    {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
         messages,
-        source: 'groq',
-        fetchImpl,
-      });
-    } catch (err) {
-      groqErr = err;
+        allowPaidFallback: params.settings.allowPaidFallback,
+      }),
+    },
+    22000,
+    fetchImpl
+  );
+
+  const payload = (await res.json().catch(() => ({}))) as {
+    source?: 'groq' | 'siliconflow';
+    content?: string;
+    error?: string;
+  };
+
+  if (!res.ok) {
+    if (res.status === 401) {
+      throw new Error('Unlock app passcode in Settings first.');
     }
-  } else {
-    groqErr = new Error('Missing Groq API key');
+    if (res.status === 503) {
+      throw new Error(payload.error || 'Server AI secrets not configured yet.');
+    }
+    throw new Error(payload.error || `AI proxy HTTP ${res.status}`);
   }
 
-  if (params.settings.allowPaidFallback && params.settings.siliconflowKey.trim()) {
-    return await callChatCompletion({
-      url: params.settings.siliconflowUrl.trim() || DEFAULT_SILICONFLOW_URL,
-      apiKey: params.settings.siliconflowKey.trim(),
-      model: params.settings.siliconflowModel.trim() || DEFAULT_SILICONFLOW_MODEL,
-      messages,
-      source: 'siliconflow',
-      fetchImpl,
-    });
-  }
-
-  throw groqErr instanceof Error ? groqErr : new Error('AI lookup failed');
+  const source = payload.source === 'siliconflow' ? 'siliconflow' : 'groq';
+  return parseAiMealContent(payload.content ?? '', source);
 }
 
 export async function resolveTypedMeal(

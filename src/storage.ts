@@ -4,8 +4,13 @@ import {
   partitionMealsBy30Days,
   serializeMealsCsv,
 } from './core.ts';
-import { DEFAULT_SILICONFLOW_MODEL, DEFAULT_SILICONFLOW_URL } from './lookup.ts';
-import type { AppSettings, FoodCandidate, MealEntry, UserProfile } from './types.ts';
+import type {
+  AppSettings,
+  FoodCandidate,
+  MealEntry,
+  ServerStatus,
+  UserProfile,
+} from './types.ts';
 
 const DB_NAME = 'calorie_tracker_v1';
 const DB_VERSION = 1;
@@ -36,12 +41,7 @@ export function defaultProfile(): UserProfile {
 
 export function defaultSettings(): AppSettings {
   return {
-    groqKey: '',
-    siliconflowKey: '',
-    siliconflowUrl: DEFAULT_SILICONFLOW_URL,
-    siliconflowModel: DEFAULT_SILICONFLOW_MODEL,
     allowPaidFallback: false,
-    githubToken: '',
     gistId: '',
   };
 }
@@ -64,7 +64,18 @@ export function loadSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(KEY_SETTINGS);
     if (!raw) return defaultSettings();
-    return { ...defaultSettings(), ...(JSON.parse(raw) as Partial<AppSettings>) };
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const clean: AppSettings = {
+      allowPaidFallback: Boolean(parsed.allowPaidFallback),
+      gistId: typeof parsed.gistId === 'string' ? parsed.gistId : '',
+      lastSyncAt: typeof parsed.lastSyncAt === 'string' ? parsed.lastSyncAt : undefined,
+      gistAuthError: Boolean(parsed.gistAuthError),
+    };
+    // Scrub legacy plaintext client secrets if present from earlier versions
+    if ('groqKey' in parsed || 'siliconflowKey' in parsed || 'githubToken' in parsed) {
+      localStorage.setItem(KEY_SETTINGS, JSON.stringify(clean));
+    }
+    return clean;
   } catch {
     return defaultSettings();
   }
@@ -193,12 +204,38 @@ export async function replaceFoodCache(items: FoodCandidate[]): Promise<void> {
   await idbPutAll(STORE_CACHE, items, KEY_FALLBACK_CACHE, true);
 }
 
-function githubHeaders(token: string): Record<string, string> {
-  return {
-    Accept: 'application/vnd.github+json',
-    Authorization: `Bearer ${token.trim()}`,
-    'Content-Type': 'application/json',
-  };
+export async function fetchServerStatus(): Promise<ServerStatus> {
+  try {
+    const res = await fetch('./api/status', { credentials: 'same-origin' });
+    if (!res.ok) throw new Error('status failed');
+    return (await res.json()) as ServerStatus;
+  } catch {
+    return {
+      passcodeConfigured: false,
+      authenticated: false,
+      groqConfigured: false,
+      siliconflowConfigured: false,
+      gistConfigured: false,
+      gistId: '',
+    };
+  }
+}
+
+export async function unlockSession(passcode: string): Promise<void> {
+  const res = await fetch('./api/unlock', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ passcode }),
+  });
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `Unlock failed (HTTP ${res.status})`);
+  }
+}
+
+export async function logoutSession(): Promise<void> {
+  await fetch('./api/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => undefined);
 }
 
 interface GistResponse {
@@ -206,43 +243,42 @@ interface GistResponse {
   files: Record<string, { filename: string; content?: string; raw_url?: string }>;
 }
 
-async function fetchGist(gistId: string, token: string): Promise<GistResponse> {
-  const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId.trim())}`, {
-    headers: githubHeaders(token),
+async function callGistProxy<T>(payload: Record<string, unknown>): Promise<T> {
+  const res = await fetch('./api/gist', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
   });
   if (res.status === 401 || res.status === 403) {
-    const err = new Error(`GitHub auth error (${res.status})`) as Error & { authError?: boolean };
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    const err = new Error(data.error || `Auth error (${res.status})`) as Error & {
+      authError?: boolean;
+    };
     err.authError = true;
     throw err;
   }
-  if (!res.ok) throw new Error(`GitHub Gist read HTTP ${res.status}`);
-  return (await res.json()) as GistResponse;
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error || `GitHub Gist HTTP ${res.status}`);
+  }
+  return (await res.json()) as T;
 }
 
-export async function createPrivateGist(
-  githubToken: string,
-  state: { profile: UserProfile; meals: MealEntry[]; cache: FoodCandidate[] }
-): Promise<string> {
-  const res = await fetch('https://api.github.com/gists', {
-    method: 'POST',
-    headers: githubHeaders(githubToken),
-    body: JSON.stringify({
-      description: 'Personal Calorie & Macro Tracker PWA Backup (Hot 30d JSON + Cold CSV)',
-      public: false,
-      files: {
-        'profile.json': { content: JSON.stringify(state.profile, null, 2) },
-        'recent-30d.json': { content: JSON.stringify(state.meals, null, 2) },
-        'food-cache.json': { content: JSON.stringify(state.cache, null, 2) },
-      },
-    }),
+export async function createPrivateGist(state: {
+  profile: UserProfile;
+  meals: MealEntry[];
+  cache: FoodCandidate[];
+}): Promise<string> {
+  const data = await callGistProxy<{ id: string }>({
+    action: 'create',
+    description: 'Personal Calorie & Macro Tracker PWA Backup (Hot 30d JSON + Cold CSV)',
+    files: {
+      'profile.json': { content: JSON.stringify(state.profile, null, 2) },
+      'recent-30d.json': { content: JSON.stringify(state.meals, null, 2) },
+      'food-cache.json': { content: JSON.stringify(state.cache, null, 2) },
+    },
   });
-  if (res.status === 401 || res.status === 403) {
-    const err = new Error(`GitHub auth error (${res.status})`) as Error & { authError?: boolean };
-    err.authError = true;
-    throw err;
-  }
-  if (!res.ok) throw new Error(`Failed to create Gist (HTTP ${res.status})`);
-  const data = (await res.json()) as GistResponse;
   return data.id;
 }
 
@@ -252,13 +288,13 @@ export async function syncWithGist(state: {
   meals: MealEntry[];
   cache: FoodCandidate[];
 }): Promise<{ hotMeals: MealEntry[]; archivedCount: number; syncedAt: string }> {
-  const { githubToken, gistId } = state.settings;
-  if (!githubToken.trim() || !gistId.trim()) {
-    throw new Error('Configure GitHub token and Gist ID in Settings first.');
+  const { gistId } = state.settings;
+  if (!gistId.trim()) {
+    throw new Error('Configure Gist ID in Settings (or click Create Private Gist) first.');
   }
 
   const { hot, archiveByMonth } = partitionMealsBy30Days(state.meals);
-  const existing = await fetchGist(gistId, githubToken);
+  const existing = await callGistProxy<GistResponse>({ action: 'get', gistId });
 
   const filesPatch: Record<string, { content: string }> = {
     'profile.json': { content: JSON.stringify(state.profile, null, 2) },
@@ -283,22 +319,8 @@ export async function syncWithGist(state: {
     filesPatch[filename] = { content: serializeMealsCsv(merged) };
   }
 
-  const patchRes = await fetch(
-    `https://api.github.com/gists/${encodeURIComponent(gistId.trim())}`,
-    {
-      method: 'PATCH',
-      headers: githubHeaders(githubToken),
-      body: JSON.stringify({ files: filesPatch }),
-    }
-  );
-  if (patchRes.status === 401 || patchRes.status === 403) {
-    const err = new Error(`GitHub auth error (${patchRes.status})`) as Error & { authError?: boolean };
-    err.authError = true;
-    throw err;
-  }
-  if (!patchRes.ok) throw new Error(`GitHub Gist sync HTTP ${patchRes.status}`);
+  await callGistProxy<{ ok: boolean }>({ action: 'patch', gistId, files: filesPatch });
 
-  // Only prune >30d rows from hot IndexedDB after remote Gist write succeeded
   if (archivedCount > 0) {
     await replaceAllHotMeals(hot);
   }
@@ -310,11 +332,8 @@ export async function syncWithGist(state: {
   };
 }
 
-export async function listGistArchiveMonths(
-  gistId: string,
-  githubToken: string
-): Promise<string[]> {
-  const gist = await fetchGist(gistId, githubToken);
+export async function listGistArchiveMonths(gistId: string): Promise<string[]> {
+  const gist = await callGistProxy<GistResponse>({ action: 'get', gistId });
   return Object.keys(gist.files)
     .filter((f) => /^\d{4}-\d{2}\.csv$/.test(f))
     .map((f) => f.replace('.csv', ''))
@@ -323,29 +342,37 @@ export async function listGistArchiveMonths(
 
 export async function fetchArchiveMonthFromGist(
   gistId: string,
-  githubToken: string,
   monthKey: string
 ): Promise<{ meals: MealEntry[]; rawCsv: string }> {
-  const gist = await fetchGist(gistId, githubToken);
+  const gist = await callGistProxy<GistResponse>({ action: 'get', gistId });
   const file = gist.files[`${monthKey}.csv`];
   if (!file) return { meals: [], rawCsv: '' };
   let rawCsv = file.content ?? '';
   if (!rawCsv && file.raw_url) {
-    const res = await fetch(file.raw_url);
-    if (res.ok) rawCsv = await res.text();
+    const rawRes = await callGistProxy<{ content: string }>({
+      action: 'fetchRaw',
+      rawUrl: file.raw_url,
+    });
+    rawCsv = rawRes.content;
   }
   return { meals: parseMealsCsv(rawCsv), rawCsv };
 }
 
 export async function restoreFromGist(
-  gistId: string,
-  githubToken: string
+  gistId: string
 ): Promise<{ profile: UserProfile | null; meals: MealEntry[]; cache: FoodCandidate[] }> {
-  const gist = await fetchGist(gistId, githubToken);
+  const gist = await callGistProxy<GistResponse>({ action: 'get', gistId });
   const readJson = async <T>(name: string): Promise<T | null> => {
     const f = gist.files[name];
     if (!f) return null;
-    const text = f.content ?? (f.raw_url ? await (await fetch(f.raw_url)).text() : '');
+    let text = f.content ?? '';
+    if (!text && f.raw_url) {
+      const rawRes = await callGistProxy<{ content: string }>({
+        action: 'fetchRaw',
+        rawUrl: f.raw_url,
+      });
+      text = rawRes.content;
+    }
     return text ? (JSON.parse(text) as T) : null;
   };
 

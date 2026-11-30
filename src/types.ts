@@ -60,15 +60,19 @@ export interface MealEntry {
 }
 
 export interface AppSettings {
-  groqKey: string;
-  siliconflowKey: string;
-  siliconflowUrl: string;
-  siliconflowModel: string;
   allowPaidFallback: boolean;
-  githubToken: string;
   gistId: string;
   lastSyncAt?: string;
   gistAuthError?: boolean;
+}
+
+export interface ServerStatus {
+  passcodeConfigured: boolean;
+  authenticated: boolean;
+  groqConfigured: boolean;
+  siliconflowConfigured: boolean;
+  gistConfigured: boolean;
+  gistId: string;
 }
 
 export interface MacroTotals {

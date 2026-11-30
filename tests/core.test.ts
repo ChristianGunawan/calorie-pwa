@@ -13,15 +13,11 @@ import {
   splitComboQuery,
 } from '../src/core.ts';
 import { analyzeWithAiWaterfall, extractPhotoTime, resolveTypedMeal } from '../src/lookup.ts';
+import { handleApiRequest, type WorkerEnv } from '../worker/index.ts';
 import type { AppSettings, MealEntry } from '../src/types.ts';
 
 const baseSettings: AppSettings = {
-  groqKey: 'test-groq-key',
-  siliconflowKey: 'test-sf-key',
-  siliconflowUrl: 'https://api.siliconflow.com/v1/chat/completions',
-  siliconflowModel: 'Qwen/Qwen2.5-VL-7B-Instruct',
   allowPaidFallback: false,
-  githubToken: '',
   gistId: '',
 };
 
@@ -169,14 +165,100 @@ test('CSV round-trip preserves commas/quotes and partitionMealsBy30Days splits h
   assert.equal(part.archiveByMonth['2026-10']?.length, 1);
 });
 
-test('AI waterfall calls SiliconFlow ONLY when allowPaidFallback is true after Groq 429', async () => {
+test('Client AI calls same-origin /api/ai proxy and Worker handles Groq -> SiliconFlow fallback + auth/CSRF/SSRF gates', async () => {
+  const clientRes = await analyzeWithAiWaterfall({
+    imageUrlOrData: 'data:image/jpeg;base64,AAA',
+    photoHint: 'left half soup',
+    settings: { ...baseSettings, allowPaidFallback: true },
+    fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+      assert.equal(String(url), './api/ai');
+      assert.equal(init?.credentials, 'same-origin');
+      const sent = JSON.parse(String(init?.body)) as { allowPaidFallback: boolean };
+      assert.equal(sent.allowPaidFallback, true);
+      return new Response(
+        JSON.stringify({
+          source: 'siliconflow',
+          content: JSON.stringify({
+            mealName: 'Homemade Ramen',
+            items: [{ name: 'Ramen', servingLabel: '1 bowl', qty: 1, kcal: 610, proteinG: 25, fatG: 20, carbsG: 80 }],
+          }),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(clientRes.source, 'siliconflow');
+  assert.equal(clientRes.items[0].selected.kcal, 610);
+
+  const origin = 'https://staging-calorie-pwa.gunawancg111.workers.dev';
+  const env: WorkerEnv = {
+    APP_PASSCODE: 'secret-1234',
+    GROQ_API_KEY: 'gsk-server-secret',
+    SILICONFLOW_API_KEY: 'sk-server-secret',
+    GITHUB_TOKEN: 'ghp-server-secret',
+  };
+
+  // 1. Fail-closed 503 if APP_PASSCODE is missing
+  const noPassRes = await handleApiRequest(
+    new Request(`${origin}/api/ai`, { method: 'POST', headers: { Origin: origin }, body: '{}' }),
+    {}
+  );
+  assert.equal(noPassRes.status, 503);
+
+  // 2. Cross-origin CSRF blocked (403)
+  const csrfRes = await handleApiRequest(
+    new Request(`${origin}/api/unlock`, {
+      method: 'POST',
+      headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passcode: 'secret-1234' }),
+    }),
+    env
+  );
+  assert.equal(csrfRes.status, 403);
+
+  // 3. Unauthenticated /api/ai rejected (401)
+  const unauthRes = await handleApiRequest(
+    new Request(`${origin}/api/ai`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }),
+    }),
+    env
+  );
+  assert.equal(unauthRes.status, 401);
+
+  // 4. Wrong passcode rejected (401); right passcode issues HttpOnly Secure SameSite=Strict cookie
+  const badUnlock = await handleApiRequest(
+    new Request(`${origin}/api/unlock`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passcode: 'wrong' }),
+    }),
+    env
+  );
+  assert.equal(badUnlock.status, 401);
+
+  const goodUnlock = await handleApiRequest(
+    new Request(`${origin}/api/unlock`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passcode: 'secret-1234' }),
+    }),
+    env
+  );
+  assert.equal(goodUnlock.status, 200);
+  const setCookie = goodUnlock.headers.get('set-cookie') ?? '';
+  assert.ok(setCookie.includes('HttpOnly'));
+  assert.ok(setCookie.includes('Secure'));
+  assert.ok(setCookie.includes('SameSite=Strict'));
+  const cookiePair = setCookie.split(';')[0];
+
+  // 5. Paid fallback gate on Groq 429 + SSRF check on /api/gist
   const calledUrls: string[] = [];
-  const mockFetch = (async (url: string | URL | Request) => {
+  const mockUpstream = (async (url: string | URL | Request) => {
     const u = String(url);
     calledUrls.push(u);
-    if (u.includes('groq.com')) {
-      return new Response('rate limited', { status: 429 });
-    }
+    if (u.includes('groq.com')) return new Response('rate limit', { status: 429 });
     return new Response(
       JSON.stringify({
         choices: [
@@ -190,33 +272,51 @@ test('AI waterfall calls SiliconFlow ONLY when allowPaidFallback is true after G
           },
         ],
       }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } }
+      { status: 200 }
     );
   }) as typeof fetch;
 
-  await assert.rejects(
-    () =>
-      analyzeWithAiWaterfall({
-        imageUrlOrData: 'data:image/jpeg;base64,AAA',
-        settings: { ...baseSettings, allowPaidFallback: false },
-        fetchImpl: mockFetch,
+  const noFallback = await handleApiRequest(
+    new Request(`${origin}/api/ai`, {
+      method: 'POST',
+      headers: { Origin: origin, Cookie: cookiePair, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,AAA' } }] }],
+        allowPaidFallback: false,
       }),
-    /429/
+    }),
+    env,
+    mockUpstream
   );
+  assert.equal(noFallback.status, 429);
   assert.equal(calledUrls.length, 1);
-  assert.ok(calledUrls[0].includes('groq.com'));
 
   calledUrls.length = 0;
-  const fallbackRes = await analyzeWithAiWaterfall({
-    imageUrlOrData: 'data:image/jpeg;base64,AAA',
-    photoHint: 'left half soup',
-    settings: { ...baseSettings, allowPaidFallback: true },
-    fetchImpl: mockFetch,
-  });
+  const withFallback = await handleApiRequest(
+    new Request(`${origin}/api/ai`, {
+      method: 'POST',
+      headers: { Origin: origin, Cookie: cookiePair, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,AAA' } }] }],
+        allowPaidFallback: true,
+      }),
+    }),
+    env,
+    mockUpstream
+  );
+  assert.equal(withFallback.status, 200);
   assert.equal(calledUrls.length, 2);
   assert.ok(calledUrls[1].includes('api.siliconflow.com'));
-  assert.equal(fallbackRes.source, 'siliconflow');
-  assert.equal(fallbackRes.items[0].selected.kcal, 610);
+
+  const ssrfGist = await handleApiRequest(
+    new Request(`${origin}/api/gist`, {
+      method: 'POST',
+      headers: { Origin: origin, Cookie: cookiePair, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'get', gistId: '../../users/evil' }),
+    }),
+    env
+  );
+  assert.equal(ssrfGist.status, 400);
 });
 
 test('Night Recap parses meal slots/times and resolves yoshinoya+onsen egg, 7/11 apple, sakura udon', async () => {

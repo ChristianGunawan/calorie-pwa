@@ -1,14 +1,10 @@
-const CACHE_NAME = 'caltrack-v2';
+const CACHE_NAME = 'caltrack-v3';
 const APP_SHELL = ['./', './index.html', './manifest.webmanifest', './icon.svg', './tempo-compact.json'];
 
 const BYPASS_HOSTS = [
-  'api.groq.com',
-  'api.siliconflow.com',
-  'api.github.com',
   'api.nal.usda.gov',
   'search.openfoodfacts.org',
   'world.openfoodfacts.org',
-  'gist.githubusercontent.com',
 ];
 
 self.addEventListener('install', (event) => {
@@ -32,11 +28,12 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
-// Network-first for same-origin requests so deploys update immediately; cache fallback when offline.
+// Network-first for same-origin static assets; never cache /api/* responses.
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
+  if (url.pathname.startsWith('/api/')) return;
   if (BYPASS_HOSTS.some((h) => url.hostname.includes(h))) return;
   if (url.origin !== self.location.origin) return;
 

@@ -1,0 +1,402 @@
+export interface WorkerEnv {
+  APP_PASSCODE?: string;
+  GROQ_API_KEY?: string;
+  SILICONFLOW_API_KEY?: string;
+  SILICONFLOW_URL?: string;
+  SILICONFLOW_MODEL?: string;
+  GITHUB_TOKEN?: string;
+  GIST_ID?: string;
+  ASSETS?: { fetch: (req: Request) => Promise<Response> };
+}
+
+const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
+const GROQ_MODEL = 'meta-llama/llama-4-scout-17b-16e-instruct';
+const DEFAULT_SILICONFLOW_URL = 'https://api.siliconflow.com/v1/chat/completions';
+const DEFAULT_SILICONFLOW_MODEL = 'Qwen/Qwen2.5-VL-7B-Instruct';
+const MAX_AI_BODY_BYTES = 1_500_000;
+const SESSION_TTL_SEC = 90 * 24 * 60 * 60;
+const COOKIE_NAME = 'ct_session';
+const GIST_ID_RE = /^[a-f0-9]{10,64}$/i;
+const IMAGE_URL_RE = /^(?:https:\/\/|data:image\/(?:jpeg|jpg|png|webp);base64,)/i;
+
+const enc = new TextEncoder();
+
+function jsonResponse(
+  body: unknown,
+  status = 200,
+  extraHeaders: Record<string, string> = {}
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      ...extraHeaders,
+    },
+  });
+}
+
+function toHex(buf: ArrayBuffer): string {
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function fromHex(hex: string): Uint8Array<ArrayBuffer> | null {
+  if (!/^[a-f0-9]+$/i.test(hex) || hex.length % 2 !== 0) return null;
+  const out = new Uint8Array(new ArrayBuffer(hex.length / 2));
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+/** Constant-time string comparison using an ephemeral HMAC key. */
+export async function constantTimeEqual(a: string, b: string): Promise<boolean> {
+  const randomBytes = crypto.getRandomValues(new Uint8Array(32));
+  const key = await crypto.subtle.importKey(
+    'raw',
+    randomBytes,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(a));
+  return crypto.subtle.verify('HMAC', key, sig, enc.encode(b));
+}
+
+async function importSessionKey(passcode: string): Promise<CryptoKey> {
+  return crypto.subtle.importKey(
+    'raw',
+    enc.encode(`caltrack-session-v1:${passcode}`),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify']
+  );
+}
+
+export async function signSessionToken(passcode: string, expMs: number): Promise<string> {
+  const key = await importSessionKey(passcode);
+  const payload = String(expMs);
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(payload));
+  return `${payload}.${toHex(sig)}`;
+}
+
+export async function verifySessionToken(
+  token: string | undefined,
+  passcode: string | undefined,
+  nowMs = Date.now()
+): Promise<boolean> {
+  if (!token || !passcode) return false;
+  const dot = token.indexOf('.');
+  if (dot <= 0) return false;
+  const expStr = token.slice(0, dot);
+  const sigHex = token.slice(dot + 1);
+  const expMs = Number(expStr);
+  if (!Number.isFinite(expMs) || expMs <= nowMs) return false;
+  const sigBytes = fromHex(sigHex);
+  if (!sigBytes) return false;
+  const key = await importSessionKey(passcode);
+  return crypto.subtle.verify('HMAC', key, sigBytes, enc.encode(expStr));
+}
+
+function readCookie(req: Request, name: string): string | undefined {
+  const raw = req.headers.get('cookie') ?? '';
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    if (part.slice(0, eq).trim() === name) {
+      return part.slice(eq + 1).trim();
+    }
+  }
+  return undefined;
+}
+
+function isSameOriginPost(req: Request, url: URL): boolean {
+  const secFetchSite = req.headers.get('sec-fetch-site');
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    return false;
+  }
+  const origin = req.headers.get('origin');
+  if (origin && origin !== url.origin) return false;
+  return true;
+}
+
+function validateAiMessages(messages: unknown): boolean {
+  if (!Array.isArray(messages) || messages.length === 0 || messages.length > 6) return false;
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') return false;
+    const content = (msg as { content?: unknown }).content;
+    if (typeof content === 'string') continue;
+    if (!Array.isArray(content)) return false;
+    for (const part of content) {
+      if (!part || typeof part !== 'object') return false;
+      const p = part as { type?: string; image_url?: { url?: string } };
+      if (p.type === 'image_url') {
+        const u = p.image_url?.url;
+        if (typeof u !== 'string' || !IMAGE_URL_RE.test(u)) return false;
+      }
+    }
+  }
+  return true;
+}
+
+async function callUpstreamChat(params: {
+  url: string;
+  apiKey: string;
+  model: string;
+  messages: unknown[];
+  fetchImpl: typeof fetch;
+}): Promise<{ ok: true; content: string } | { ok: false; status: number }> {
+  const res = await params.fetchImpl(params.url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${params.apiKey}`,
+    },
+    body: JSON.stringify({
+      model: params.model,
+      messages: params.messages,
+      temperature: 0.2,
+      max_tokens: 700,
+    }),
+  });
+  if (!res.ok) return { ok: false, status: res.status };
+  const payload = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const content = payload.choices?.[0]?.message?.content ?? '';
+  if (!content) return { ok: false, status: 502 };
+  return { ok: true, content };
+}
+
+function githubHeaders(token: string): Record<string, string> {
+  return {
+    Accept: 'application/vnd.github+json',
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+    'User-Agent': 'CalTrack-Worker/1.0',
+  };
+}
+
+export async function handleApiRequest(
+  req: Request,
+  env: WorkerEnv,
+  fetchImpl: typeof fetch = fetch
+): Promise<Response> {
+  const url = new URL(req.url);
+  const passcode = env.APP_PASSCODE?.trim();
+
+  if (req.method === 'GET' && url.pathname === '/api/status') {
+    const token = readCookie(req, COOKIE_NAME);
+    const authenticated = await verifySessionToken(token, passcode);
+    const serverGistId = env.GIST_ID?.trim() ?? '';
+    return jsonResponse({
+      passcodeConfigured: Boolean(passcode),
+      authenticated,
+      groqConfigured: Boolean(env.GROQ_API_KEY?.trim()),
+      siliconflowConfigured: Boolean(env.SILICONFLOW_API_KEY?.trim()),
+      gistConfigured: Boolean(env.GITHUB_TOKEN?.trim()),
+      gistId: authenticated && GIST_ID_RE.test(serverGistId) ? serverGistId : '',
+    });
+  }
+
+  if (req.method !== 'POST') {
+    return jsonResponse({ error: 'Method not allowed' }, 405);
+  }
+
+  if (!isSameOriginPost(req, url)) {
+    return jsonResponse({ error: 'Cross-origin request blocked' }, 403);
+  }
+
+  if (url.pathname === '/api/logout') {
+    const secure = url.protocol === 'https:' ? '; Secure' : '';
+    return jsonResponse(
+      { ok: true },
+      200,
+      {
+        'Set-Cookie': `${COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0${secure}`,
+      }
+    );
+  }
+
+  if (!passcode) {
+    return jsonResponse(
+      { error: 'APP_PASSCODE is not configured in server secrets yet.' },
+      503
+    );
+  }
+
+  if (url.pathname === '/api/unlock') {
+    const body = (await req.json().catch(() => null)) as { passcode?: unknown } | null;
+    const candidate = typeof body?.passcode === 'string' ? body.passcode.trim() : '';
+    if (!candidate || !(await constantTimeEqual(candidate, passcode))) {
+      return jsonResponse({ error: 'Invalid passcode' }, 401);
+    }
+    const expMs = Date.now() + SESSION_TTL_SEC * 1000;
+    const session = await signSessionToken(passcode, expMs);
+    const secure = url.protocol === 'https:' ? '; Secure' : '';
+    return jsonResponse(
+      { ok: true },
+      200,
+      {
+        'Set-Cookie': `${COOKIE_NAME}=${session}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=${SESSION_TTL_SEC}${secure}`,
+      }
+    );
+  }
+
+  const sessionToken = readCookie(req, COOKIE_NAME);
+  if (!(await verifySessionToken(sessionToken, passcode))) {
+    return jsonResponse({ error: 'Unauthorized. Unlock passcode in Settings.' }, 401);
+  }
+
+  if (url.pathname === '/api/ai') {
+    const declaredLen = Number(req.headers.get('content-length') ?? '0');
+    if (declaredLen > MAX_AI_BODY_BYTES) {
+      return jsonResponse({ error: 'Payload too large' }, 413);
+    }
+    const raw = await req.text();
+    if (enc.encode(raw).byteLength > MAX_AI_BODY_BYTES) {
+      return jsonResponse({ error: 'Payload too large' }, 413);
+    }
+    const body = (() => {
+      try {
+        return JSON.parse(raw) as { messages?: unknown; allowPaidFallback?: unknown };
+      } catch {
+        return null;
+      }
+    })();
+    if (!body || !validateAiMessages(body.messages)) {
+      return jsonResponse({ error: 'Invalid AI request payload' }, 400);
+    }
+
+    const allowPaidFallback = body.allowPaidFallback === true;
+    const groqKey = env.GROQ_API_KEY?.trim();
+    const sfKey = env.SILICONFLOW_API_KEY?.trim();
+
+    let lastStatus = 503;
+    if (groqKey) {
+      try {
+        const res = await callUpstreamChat({
+          url: GROQ_URL,
+          apiKey: groqKey,
+          model: GROQ_MODEL,
+          messages: body.messages as unknown[],
+          fetchImpl,
+        });
+        if (res.ok) return jsonResponse({ source: 'groq', content: res.content }, 200);
+        lastStatus = res.status;
+      } catch {
+        lastStatus = 502;
+      }
+    }
+
+    if (allowPaidFallback && sfKey) {
+      try {
+        const res = await callUpstreamChat({
+          url: env.SILICONFLOW_URL?.trim() || DEFAULT_SILICONFLOW_URL,
+          apiKey: sfKey,
+          model: env.SILICONFLOW_MODEL?.trim() || DEFAULT_SILICONFLOW_MODEL,
+          messages: body.messages as unknown[],
+          fetchImpl,
+        });
+        if (res.ok) return jsonResponse({ source: 'siliconflow', content: res.content }, 200);
+        lastStatus = res.status;
+      } catch {
+        lastStatus = 502;
+      }
+    }
+
+    if (!groqKey && !(allowPaidFallback && sfKey)) {
+      return jsonResponse({ error: 'No AI key configured in server secrets.' }, 503);
+    }
+    return jsonResponse(
+      { error: `AI provider failed (HTTP ${lastStatus})` },
+      lastStatus === 429 ? 429 : 502
+    );
+  }
+
+  if (url.pathname === '/api/gist') {
+    const ghToken = env.GITHUB_TOKEN?.trim();
+    if (!ghToken) {
+      return jsonResponse({ error: 'GITHUB_TOKEN is not configured in server secrets.' }, 503);
+    }
+    const body = (await req.json().catch(() => null)) as {
+      action?: string;
+      gistId?: string;
+      description?: string;
+      files?: Record<string, { content: string }>;
+      rawUrl?: string;
+    } | null;
+
+    if (!body?.action) {
+      return jsonResponse({ error: 'Missing gist action' }, 400);
+    }
+
+    if (body.action === 'create') {
+      const res = await fetchImpl('https://api.github.com/gists', {
+        method: 'POST',
+        headers: githubHeaders(ghToken),
+        body: JSON.stringify({
+          description: body.description || 'CalTrack Backup',
+          public: false,
+          files: body.files ?? {},
+        }),
+      });
+      if (!res.ok) return jsonResponse({ error: `GitHub Gist HTTP ${res.status}` }, res.status);
+      const data = (await res.json()) as { id: string };
+      return jsonResponse({ id: data.id }, 200);
+    }
+
+    if (body.action === 'fetchRaw') {
+      const rawUrl = body.rawUrl ?? '';
+      if (!rawUrl.startsWith('https://gist.githubusercontent.com/')) {
+        return jsonResponse({ error: 'Invalid gist raw URL' }, 400);
+      }
+      const res = await fetchImpl(rawUrl);
+      if (!res.ok) return jsonResponse({ error: `GitHub raw HTTP ${res.status}` }, res.status);
+      return jsonResponse({ content: await res.text() }, 200);
+    }
+
+    const targetId = (body.gistId || env.GIST_ID || '').trim();
+    if (!GIST_ID_RE.test(targetId)) {
+      return jsonResponse({ error: 'Invalid Gist ID format' }, 400);
+    }
+    const gistEndpoint = `https://api.github.com/gists/${targetId}`;
+
+    if (body.action === 'get') {
+      const res = await fetchImpl(gistEndpoint, { headers: githubHeaders(ghToken) });
+      if (!res.ok) return jsonResponse({ error: `GitHub Gist HTTP ${res.status}` }, res.status);
+      return jsonResponse(await res.json(), 200);
+    }
+
+    if (body.action === 'patch') {
+      const res = await fetchImpl(gistEndpoint, {
+        method: 'PATCH',
+        headers: githubHeaders(ghToken),
+        body: JSON.stringify({ files: body.files ?? {} }),
+      });
+      if (!res.ok) return jsonResponse({ error: `GitHub Gist HTTP ${res.status}` }, res.status);
+      return jsonResponse({ ok: true }, 200);
+    }
+
+    return jsonResponse({ error: 'Unknown gist action' }, 400);
+  }
+
+  return jsonResponse({ error: 'Not found' }, 404);
+}
+
+export default {
+  async fetch(req: Request, env: WorkerEnv): Promise<Response> {
+    const url = new URL(req.url);
+    if (url.pathname.startsWith('/api/')) {
+      return handleApiRequest(req, env);
+    }
+    if (env.ASSETS) {
+      return env.ASSETS.fetch(req);
+    }
+    return new Response('Not found', { status: 404 });
+  },
+};

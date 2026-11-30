@@ -23,17 +23,20 @@ import {
   deleteMealById,
   downloadTextFile,
   fetchArchiveMonthFromGist,
+  fetchServerStatus,
   listGistArchiveMonths,
   loadFoodCache,
   loadMeals,
   loadProfile,
   loadSettings,
+  logoutSession,
   requestPersistentStorage,
   restoreFromGist,
   saveFoodCacheItem,
   saveProfile,
   saveSettings,
   syncWithGist,
+  unlockSession,
   upsertMeal,
 } from './storage.ts';
 import type {
@@ -43,6 +46,7 @@ import type {
   GoalMode,
   MealEntry,
   MealSubItem,
+  ServerStatus,
   UserProfile,
 } from './types.ts';
 
@@ -112,6 +116,7 @@ interface AppState {
   archiveCsv: string;
   archiveLoading: boolean;
   syncStatus: string;
+  serverStatus: ServerStatus;
 }
 
 const state: AppState = {
@@ -139,6 +144,14 @@ const state: AppState = {
   archiveCsv: '',
   archiveLoading: false,
   syncStatus: '',
+  serverStatus: {
+    passcodeConfigured: false,
+    authenticated: false,
+    groqConfigured: false,
+    siliconflowConfigured: false,
+    gistConfigured: false,
+    gistId: '',
+  },
 };
 
 const appEl = document.getElementById('app')!;
@@ -304,7 +317,9 @@ async function handleAnalyzeTyped(query: string, editingId: string | null = null
 }
 
 async function runBackgroundSync() {
-  if (!state.settings.githubToken.trim() || !state.settings.gistId.trim()) return;
+  if (!state.serverStatus.authenticated || !state.serverStatus.gistConfigured || !state.settings.gistId.trim()) {
+    return;
+  }
   try {
     const res = await syncWithGist({
       settings: state.settings,
@@ -705,8 +720,8 @@ function renderHistoryTab(): string {
       <button type="button" id="btn-load-months" class="secondary small">${state.archiveLoading ? 'Loading…' : 'Check Months'}</button>
     </div>
     ${
-      !state.settings.githubToken || !state.settings.gistId
-        ? `<p class="muted" style="margin:0">Connect your Private GitHub Gist in Settings to archive &amp; browse &gt;30-day CSV months.</p>`
+      !state.serverStatus.authenticated || !state.serverStatus.gistConfigured || !state.settings.gistId
+        ? `<p class="muted" style="margin:0">Unlock passcode &amp; connect Private GitHub Gist in Settings to browse &gt;30-day CSV months.</p>`
         : state.archiveMonths.length === 0
           ? `<p class="muted" style="margin:0">Tap "Check Months" to list archived YYYY-MM.csv files.</p>`
           : `<div class="chips" style="margin-bottom:10px">
@@ -745,6 +760,7 @@ function renderHistoryTab(): string {
 function renderSettingsTab(): string {
   const p = state.profile;
   const s = state.settings;
+  const srv = state.serverStatus;
   return `<div class="card">
     <div class="card-title">Goal, Body Stats &amp; Daily Targets (0 AI)</div>
     ${renderBodyStatsCalculator('set', p)}
@@ -752,38 +768,41 @@ function renderSettingsTab(): string {
   </div>
 
   <div class="card">
-    <div class="card-title">AI Keys (Device Local Only)</div>
-    <div class="field" style="margin-bottom:8px">
-      <label>Groq API Key (Free Primary Vision &amp; Text)</label>
-      <input id="set-groq-key" type="password" value="${esc(s.groqKey)}" placeholder="gsk_..." />
+    <div class="card-title">Server Security &amp; Passcode Unlock</div>
+    <p class="muted" style="margin-top:0">API keys live encrypted on Cloudflare (never in JS or device storage).</p>
+    <div class="chips" style="margin-bottom:10px">
+      <span class="badge ${srv.authenticated ? 'cut' : ''}">${srv.authenticated ? 'Unlocked (HttpOnly)' : 'Locked'}</span>
+      <span class="badge ${srv.groqConfigured ? 'cut' : ''}">Groq ${srv.groqConfigured ? 'Ready' : 'Missing'}</span>
+      <span class="badge ${srv.siliconflowConfigured ? 'cut' : ''}">SiliconFlow ${srv.siliconflowConfigured ? 'Ready' : 'Off'}</span>
+      <span class="badge ${srv.gistConfigured ? 'cut' : ''}">Gist Token ${srv.gistConfigured ? 'Ready' : 'Missing'}</span>
     </div>
+    ${
+      !srv.passcodeConfigured
+        ? `<div class="banner warn">Set <code>APP_PASSCODE</code> &amp; <code>GROQ_API_KEY</code> in Cloudflare Worker Secrets (or GitHub Secrets sync) to enable AI &amp; Gist backup.</div>`
+        : srv.authenticated
+          ? `<div class="row-between" style="margin-bottom:8px">
+              <span class="muted">This device has an active 90-day HttpOnly session.</span>
+              <button type="button" id="btn-lock-app" class="secondary small">Lock Device</button>
+            </div>`
+          : `<div class="omni-row" style="margin-bottom:8px">
+              <input id="set-passcode" type="password" placeholder="Enter APP_PASSCODE to unlock AI &amp; Gist" />
+              <button type="button" id="btn-unlock-app" class="primary">Unlock</button>
+            </div>`
+    }
     <div class="switch-row">
       <div>
         <div style="font-weight:600;font-size:14px">Allow Paid Fallback (SiliconFlow)</div>
-        <div class="muted">Triggers ONLY if Groq fails or rate-limits</div>
+        <div class="muted">Triggers on server ONLY if Groq fails or rate-limits</div>
       </div>
       <input id="set-paid-fallback" type="checkbox" ${s.allowPaidFallback ? 'checked' : ''} />
     </div>
-    <div class="field" style="margin-bottom:8px">
-      <label>SiliconFlow API Key</label>
-      <input id="set-sf-key" type="password" value="${esc(s.siliconflowKey)}" placeholder="sk-..." />
-    </div>
-    <div class="grid-2" style="margin-bottom:10px">
-      <div class="field"><label>SiliconFlow URL</label><input id="set-sf-url" type="url" value="${esc(s.siliconflowUrl)}" /></div>
-      <div class="field"><label>SiliconFlow Model</label><input id="set-sf-model" type="text" value="${esc(s.siliconflowModel)}" /></div>
-    </div>
-    <button type="button" id="btn-save-keys" class="primary small">Save AI Settings</button>
   </div>
 
   <div class="card">
     <div class="card-title">Private GitHub Gist (&gt;30d CSV &amp; Phone Backup)</div>
-    <div class="field" style="margin-bottom:8px">
-      <label>GitHub Classic PAT (scope: <code>gist</code> only)</label>
-      <input id="set-gh-token" type="password" value="${esc(s.githubToken)}" placeholder="ghp_..." />
-    </div>
     <div class="field" style="margin-bottom:10px">
       <label>Private Gist ID</label>
-      <input id="set-gist-id" type="text" value="${esc(s.gistId)}" placeholder="Auto-filled when you click Create Private Gist" />
+      <input id="set-gist-id" type="text" value="${esc(s.gistId)}" placeholder="Auto-filled via Create Private Gist or GIST_ID secret" />
     </div>
     <div class="chips" style="margin-bottom:8px">
       <button type="button" id="btn-create-gist" class="secondary small">Create Private Gist</button>
@@ -802,6 +821,11 @@ function renderPhotoModal(): string {
         <strong>Scan Meal Photo (0 Bytes Saved)</strong>
         <button type="button" id="btn-close-modal" class="secondary small">Close</button>
       </div>
+      ${
+        !state.serverStatus.authenticated
+          ? `<div class="banner warn">App is locked. Unlock your passcode in Settings before scanning photos.</div>`
+          : ''
+      }
       <p class="muted" style="margin-top:0">Image stays in temporary RAM only during analysis and is wiped immediately.</p>
       <div class="field" style="margin-bottom:10px">
         <label>1. Take Photo or Upload from iPhone Library</label>
@@ -1265,14 +1289,11 @@ function wireAppEvents() {
   });
 
   document.getElementById('btn-load-months')?.addEventListener('click', async () => {
-    if (!state.settings.githubToken || !state.settings.gistId) return;
+    if (!state.serverStatus.authenticated || !state.settings.gistId) return;
     state.archiveLoading = true;
     render();
     try {
-      state.archiveMonths = await listGistArchiveMonths(
-        state.settings.gistId,
-        state.settings.githubToken
-      );
+      state.archiveMonths = await listGistArchiveMonths(state.settings.gistId);
       state.settings.gistAuthError = false;
       saveSettings(state.settings);
     } catch (err) {
@@ -1291,11 +1312,7 @@ function wireAppEvents() {
       state.archiveLoading = true;
       render();
       try {
-        const res = await fetchArchiveMonthFromGist(
-          state.settings.gistId,
-          state.settings.githubToken,
-          month
-        );
+        const res = await fetchArchiveMonthFromGist(state.settings.gistId, month);
         state.selectedArchiveMonth = month;
         state.archiveMeals = res.meals;
         state.archiveCsv = res.rawCsv;
@@ -1332,32 +1349,47 @@ function wireAppEvents() {
     render();
   });
 
-  document.getElementById('btn-save-keys')?.addEventListener('click', () => {
-    state.settings.groqKey = (document.getElementById('set-groq-key') as HTMLInputElement).value.trim();
-    state.settings.allowPaidFallback = (document.getElementById('set-paid-fallback') as HTMLInputElement).checked;
-    state.settings.siliconflowKey = (document.getElementById('set-sf-key') as HTMLInputElement).value.trim();
-    state.settings.siliconflowUrl = (document.getElementById('set-sf-url') as HTMLInputElement).value.trim();
-    state.settings.siliconflowModel = (document.getElementById('set-sf-model') as HTMLInputElement).value.trim();
+  document.getElementById('btn-unlock-app')?.addEventListener('click', async () => {
+    const passcode = (document.getElementById('set-passcode') as HTMLInputElement | null)?.value ?? '';
+    try {
+      await unlockSession(passcode);
+      state.serverStatus = await fetchServerStatus();
+      if (!state.settings.gistId && state.serverStatus.gistId) {
+        state.settings.gistId = state.serverStatus.gistId;
+        saveSettings(state.settings);
+      }
+      state.syncStatus = 'Device unlocked (HttpOnly session).';
+    } catch (err) {
+      state.syncStatus = err instanceof Error ? err.message : 'Unlock failed';
+    }
+    render();
+  });
+
+  document.getElementById('btn-lock-app')?.addEventListener('click', async () => {
+    await logoutSession();
+    state.serverStatus = await fetchServerStatus();
+    state.syncStatus = 'Device locked.';
+    render();
+  });
+
+  document.getElementById('set-paid-fallback')?.addEventListener('change', (e) => {
+    state.settings.allowPaidFallback = (e.target as HTMLInputElement).checked;
     saveSettings(state.settings);
-    state.syncStatus = 'AI settings saved on device.';
+    state.syncStatus = state.settings.allowPaidFallback
+      ? 'Paid fallback (SiliconFlow) enabled.'
+      : 'Paid fallback (SiliconFlow) disabled.';
     render();
   });
 
   const readGistInputs = () => {
-    state.settings.githubToken = (document.getElementById('set-gh-token') as HTMLInputElement).value.trim();
     state.settings.gistId = (document.getElementById('set-gist-id') as HTMLInputElement).value.trim();
     saveSettings(state.settings);
   };
 
   document.getElementById('btn-create-gist')?.addEventListener('click', async () => {
     readGistInputs();
-    if (!state.settings.githubToken) {
-      state.syncStatus = 'Enter a GitHub PAT with gist scope first.';
-      render();
-      return;
-    }
     try {
-      const id = await createPrivateGist(state.settings.githubToken, {
+      const id = await createPrivateGist({
         profile: state.profile,
         meals: state.meals,
         cache: state.cache,
@@ -1380,7 +1412,7 @@ function wireAppEvents() {
   document.getElementById('btn-restore-gist')?.addEventListener('click', async () => {
     readGistInputs();
     try {
-      const restored = await restoreFromGist(state.settings.gistId, state.settings.githubToken);
+      const restored = await restoreFromGist(state.settings.gistId);
       if (restored.profile) state.profile = restored.profile;
       state.meals = restored.meals;
       state.cache = restored.cache;
@@ -1901,9 +1933,18 @@ async function boot() {
   }
   void requestPersistentStorage();
 
-  const [meals, cache] = await Promise.all([loadMeals(), loadFoodCache()]);
+  const [meals, cache, srvStatus] = await Promise.all([
+    loadMeals(),
+    loadFoodCache(),
+    fetchServerStatus(),
+  ]);
   state.meals = meals;
   state.cache = cache;
+  state.serverStatus = srvStatus;
+  if (!state.settings.gistId && srvStatus.gistId) {
+    state.settings.gistId = srvStatus.gistId;
+    saveSettings(state.settings);
+  }
   render();
 
   // Lazy-load compacted 7,795-food international DB
@@ -1915,7 +1956,7 @@ async function boot() {
     })
     .catch(() => undefined);
 
-  if (state.settings.githubToken && state.settings.gistId) {
+  if (srvStatus.authenticated && srvStatus.gistConfigured && state.settings.gistId) {
     void runBackgroundSync();
   }
 }
