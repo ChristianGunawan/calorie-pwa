@@ -1,6 +1,8 @@
 {
   "name": "calorie-pwa",
   "compatibility_date": "2026-11-27",
+  "preview_urls": true,
+  "previews": {},
   "build": {
     "command": "npm run build"
   },
