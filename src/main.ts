@@ -1482,6 +1482,7 @@ function wirePhotoModal() {
       });
     } catch (err) {
       state.photoStatus = err instanceof Error ? err.message : 'Photo scan failed';
+      window.alert(`Scan failed: ${state.photoStatus}`);
       state.photoBusy = false; // before render, else UI stays on "Scanning…"
       render();
     } finally {
@@ -1967,13 +1968,17 @@ void boot();
 
 // Popup unlock: when AI says 401, ask passcode right there (no trip to Settings).
 setUnlockHook(async () => {
-  const code = window.prompt('Enter app passcode');
-  if (!code) return false;
-  try {
-    await unlockSession(code);
-    state.serverStatus = await fetchServerStatus();
-    return true;
-  } catch {
-    return false;
+  let msg = 'Enter app passcode';
+  for (let i = 0; i < 3; i++) {
+    const code = window.prompt(msg);
+    if (!code) return false;
+    try {
+      await unlockSession(code.trim());
+      state.serverStatus = await fetchServerStatus();
+      return true;
+    } catch {
+      msg = `Wrong passcode (${i + 1}/3). Try again`;
+    }
   }
+  return false;
 });
