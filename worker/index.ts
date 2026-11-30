@@ -12,9 +12,9 @@ export interface WorkerEnv {
 }
 
 const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
-const GROQ_MODEL = 'meta-llama/llama-4-scout-17b-16e-instruct';
+const GROQ_MODEL = 'qwen/qwen3.8-27b';
 const DEFAULT_SILICONFLOW_URL = 'https://api.siliconflow.com/v1/chat/completions';
-const DEFAULT_SILICONFLOW_MODEL = 'Qwen/Qwen2.5-VL-7B-Instruct';
+const DEFAULT_SILICONFLOW_MODEL = 'Qwen/Qwen3-VL-8B-Instruct';
 const MAX_AI_BODY_BYTES = 1_500_000;
 const SESSION_TTL_SEC = 90 * 24 * 60 * 60;
 const COOKIE_NAME = 'ct_session';
@@ -163,7 +163,7 @@ async function callUpstreamChat(params: {
       model: params.model,
       messages: params.messages,
       temperature: 0.2,
-      max_tokens: 700,
+      max_tokens: 1200,
     }),
   });
   if (!res.ok) return { ok: false, status: res.status };
@@ -208,16 +208,6 @@ async function readEnvSecret(env: WorkerEnv, key: string): Promise<string> {
   return '';
 }
 
-function shape(k: string) {
-  return {
-    len: k.length,
-    head: k.slice(0, 4),
-    hasSpace: /\s/.test(k),
-    nonAscii: /[^\x20-\x7e]/.test(k),
-    lines: k.split(/\r?\n/).length,
-  };
-}
-
 export async function handleApiRequest(
   req: Request,
   env: WorkerEnv,
@@ -243,13 +233,6 @@ export async function handleApiRequest(
       gistConfigured: Boolean(ghToken),
       gistId: authenticated && GIST_ID_RE.test(serverGistId) ? serverGistId : '',
       bindingCount: Object.keys(env).filter((k) => k !== 'ASSETS').length,
-      // Only after unlock: key shape (no secret leak) to debug bad pastes.
-      keyShape: authenticated
-        ? {
-            groq: shape(groqKey),
-            siliconflow: shape(sfKey),
-          }
-        : undefined,
     });
   }
 
