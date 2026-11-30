@@ -41,7 +41,7 @@ export function defaultProfile(): UserProfile {
 
 export function defaultSettings(): AppSettings {
   return {
-    allowPaidFallback: false,
+    allowPaidFallback: true,
     gistId: '',
   };
 }
@@ -66,7 +66,7 @@ export function loadSettings(): AppSettings {
     if (!raw) return defaultSettings();
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     const clean: AppSettings = {
-      allowPaidFallback: Boolean(parsed.allowPaidFallback),
+      allowPaidFallback: parsed.allowPaidFallback !== false,
       gistId: typeof parsed.gistId === 'string' ? parsed.gistId : '',
       lastSyncAt: typeof parsed.lastSyncAt === 'string' ? parsed.lastSyncAt : undefined,
       gistAuthError: Boolean(parsed.gistAuthError),
