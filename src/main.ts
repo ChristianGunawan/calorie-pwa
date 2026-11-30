@@ -101,8 +101,11 @@ interface AppState {
   tempoTuples: CompactFoodTuple[];
   omniText: string;
   modal: 'none' | 'photo' | 'confirm' | 'recap';
+  analyzeBusy: boolean;
   photoBusy: boolean;
   photoStatus: string;
+  photoUrl: string;
+  photoHint: string;
   draft: DraftMealState | null;
   recapDate: string;
   recapPhotos: RecapPhotoDraft[];
@@ -129,8 +132,11 @@ const state: AppState = {
   tempoTuples: [],
   omniText: '',
   modal: 'none',
+  analyzeBusy: false,
   photoBusy: false,
   photoStatus: '',
+  photoUrl: '',
+  photoHint: '',
   draft: null,
   recapDate: todayDateStr(),
   recapPhotos: [],
@@ -294,31 +300,36 @@ async function learnCacheItem(candidate: FoodCandidate) {
 
 async function handleAnalyzeTyped(query: string, editingId: string | null = null) {
   const q = query.trim();
-  if (!q) return;
-  if (state.draft) {
-    state.draft.busy = true;
-    render();
+  if (!q || state.analyzeBusy) return;
+  state.analyzeBusy = true;
+  if (state.draft) state.draft.busy = true;
+  render();
+  try {
+    const resolved = await resolveTypedMeal(q, {
+      cache: state.cache,
+      tempoTuples: state.tempoTuples,
+      settings: state.settings,
+      onCacheLearn: (c) => {
+        void learnCacheItem(c);
+      },
+    });
+    state.analyzeBusy = false;
+    openConfirmFromResolved({
+      editingId,
+      date: state.draft?.date,
+      time: state.draft?.time,
+      queryText: q,
+      name: resolved.mealName,
+      source: resolved.sourceSummary,
+      items: resolved.items,
+      note: resolved.aiError
+        ? `AI lookup skipped (${resolved.aiError}). Edit numbers manually or check server AI status in Settings.`
+        : undefined,
+    });
+  } finally {
+    state.analyzeBusy = false;
+    if (state.draft) state.draft.busy = false;
   }
-  const resolved = await resolveTypedMeal(q, {
-    cache: state.cache,
-    tempoTuples: state.tempoTuples,
-    settings: state.settings,
-    onCacheLearn: (c) => {
-      void learnCacheItem(c);
-    },
-  });
-  openConfirmFromResolved({
-    editingId,
-    date: state.draft?.date,
-    time: state.draft?.time,
-    queryText: q,
-    name: resolved.mealName,
-    source: resolved.sourceSummary,
-    items: resolved.items,
-    note: resolved.aiError
-      ? `AI lookup skipped (${resolved.aiError}). Edit numbers manually or add a Groq key in Settings.`
-      : undefined,
-  });
 }
 
 async function runBackgroundSync() {
@@ -349,8 +360,17 @@ async function runBackgroundSync() {
   }
 }
 
+function trailingComboSegment(raw: string): { prefix: string; term: string } {
+  const idx = raw.lastIndexOf('+');
+  if (idx === -1) return { prefix: '', term: raw.trim() };
+  return {
+    prefix: `${raw.slice(0, idx + 1).trimEnd()} `,
+    term: raw.slice(idx + 1).trim(),
+  };
+}
+
 function renderSuggestionsHtml(query: string): string {
-  const q = query.trim();
+  const { term: q } = trailingComboSegment(query);
   if (q.length < 2) return '';
   const hits = searchLocalFoods(q, state.cache, state.tempoTuples, 5);
   if (hits.length === 0) return '';
@@ -380,7 +400,8 @@ function wireSuggestionButtons(root: Element) {
   root.querySelectorAll<HTMLButtonElement>('[data-pick-id]').forEach((btn) => {
     btn.onclick = () => {
       const id = btn.dataset.pickId!;
-      const hits = searchLocalFoods(state.omniText, state.cache, state.tempoTuples, 8);
+      const { term } = trailingComboSegment(state.omniText);
+      const hits = searchLocalFoods(term, state.cache, state.tempoTuples, 8);
       const hit = hits.find((h) => h.id === id);
       if (!hit) return;
       openConfirmFromResolved({
@@ -405,8 +426,8 @@ function wireSuggestionButtons(root: Element) {
     btn.onclick = () => {
       const name = btn.dataset.stackName!;
       const input = document.getElementById('omni-input') as HTMLInputElement | null;
-      const cur = state.omniText.trim();
-      state.omniText = cur && !cur.endsWith('+') ? `${name} + ` : `${cur}${name} + `;
+      const { prefix } = trailingComboSegment(state.omniText);
+      state.omniText = `${prefix}${name} + `;
       if (input) {
         input.value = state.omniText;
         input.focus();
@@ -553,7 +574,7 @@ function renderTodayTab(): string {
     <div class="card-title">Log Meal (Photo, Type, or Night Recap)</div>
     <div class="omni-row" style="margin-bottom:8px">
       <input id="omni-input" type="text" value="${esc(state.omniText)}" placeholder="e.g. matsuya size xl, mcd big mac combo L fries L coke" />
-      <button id="btn-analyze" type="button" class="primary">Analyze</button>
+      <button id="btn-analyze" type="button" class="primary" ${state.analyzeBusy ? 'disabled' : ''}>${state.analyzeBusy ? '…' : 'Analyze'}</button>
     </div>
     <div class="omni-row">
       <button id="btn-open-photo" type="button" class="secondary" style="flex:1">📷 Photo Scan</button>
@@ -834,15 +855,15 @@ function renderPhotoModal(): string {
       <p class="muted" style="margin-top:0">Image stays in temporary RAM only during analysis and is wiped immediately.</p>
       <div class="field" style="margin-bottom:10px">
         <label>1. Take Photo or Upload from iPhone Library</label>
-        <input id="photo-file-input" type="file" accept="image/*" />
+        <input id="photo-file-input" type="file" accept="image/*" ${state.photoBusy ? 'disabled' : ''} />
       </div>
       <div class="field" style="margin-bottom:10px">
         <label>2. Or Paste Image / Website Image URL</label>
-        <input id="photo-url-input" type="url" placeholder="Paste Safari image or https://... image URL" />
+        <input id="photo-url-input" type="url" value="${esc(state.photoUrl)}" placeholder="Paste Safari image or https://... image URL" ${state.photoBusy ? 'disabled' : ''} />
       </div>
       <div class="field" style="margin-bottom:12px">
         <label>Optional Note (helps accuracy while cutting)</label>
-        <input id="photo-hint-input" type="text" placeholder="e.g. left half soup, no mayo, extra oil" />
+        <input id="photo-hint-input" type="text" value="${esc(state.photoHint)}" placeholder="e.g. left half soup, no mayo, extra oil" />
       </div>
       ${state.photoStatus ? `<div class="banner warn">${esc(state.photoStatus)}</div>` : ''}
       <button type="button" id="btn-scan-url" class="primary" style="width:100%" ${state.photoBusy ? 'disabled' : ''}>
@@ -1264,6 +1285,8 @@ function wireAppEvents() {
   document.getElementById('btn-open-photo')?.addEventListener('click', async () => {
     if (!(await ensureUnlocked())) return;
     state.photoStatus = '';
+    state.photoUrl = '';
+    state.photoHint = '';
     state.modal = 'photo';
     render();
   });
@@ -1462,8 +1485,23 @@ function wireAppEvents() {
 }
 
 function wirePhotoModal() {
+  const urlInput = document.getElementById('photo-url-input') as HTMLInputElement | null;
+  const hintInput = document.getElementById('photo-hint-input') as HTMLInputElement | null;
+  if (urlInput) {
+    urlInput.oninput = () => {
+      state.photoUrl = urlInput.value;
+    };
+  }
+  if (hintInput) {
+    hintInput.oninput = () => {
+      state.photoHint = hintInput.value;
+    };
+  }
+
   const runPhotoScan = async (imageSource: { file?: Blob; url?: string }) => {
-    const hint = (document.getElementById('photo-hint-input') as HTMLInputElement | null)?.value ?? '';
+    if (state.photoBusy) return;
+    const hint = (hintInput?.value ?? state.photoHint).trim();
+    state.photoHint = hint;
     state.photoBusy = true;
     state.photoStatus = '';
     render();
@@ -1484,7 +1522,9 @@ function wirePhotoModal() {
         photoHint: hint,
         settings: state.settings,
       });
+      if (state.modal !== 'photo') return;
       for (const item of aiRes.items) void learnCacheItem(item.selected);
+      state.photoBusy = false;
       openConfirmFromResolved({
         editingId: null,
         date: todayDateStr(),
@@ -1495,10 +1535,11 @@ function wirePhotoModal() {
         items: aiRes.items,
       });
     } catch (err) {
+      if (state.modal !== 'photo') return;
       state.photoStatus = err instanceof Error ? err.message : 'Photo scan failed';
-      window.alert(`Scan failed: ${state.photoStatus}`);
-      state.photoBusy = false; // before render, else UI stays on "Scanning…"
+      state.photoBusy = false;
       render();
+      window.alert(`Scan failed: ${state.photoStatus}`);
     } finally {
       tempImage = undefined; // Zero bytes retained
       state.photoBusy = false;
@@ -1510,7 +1551,8 @@ function wirePhotoModal() {
     if (file) void runPhotoScan({ file });
   });
 
-  document.getElementById('photo-url-input')?.addEventListener('paste', (e) => {
+  urlInput?.addEventListener('paste', (e) => {
+    if (state.photoBusy) return;
     const items = (e as ClipboardEvent).clipboardData?.items;
     if (!items) return;
     for (const item of items) {
@@ -1525,15 +1567,26 @@ function wirePhotoModal() {
     }
   });
 
-  document.getElementById('btn-scan-url')?.addEventListener('click', () => {
-    const url = (document.getElementById('photo-url-input') as HTMLInputElement | null)?.value.trim();
+  const submitUrl = () => {
+    const url = (urlInput?.value ?? state.photoUrl).trim();
+    state.photoUrl = url;
     if (!url) {
       state.photoStatus = 'Pick a photo file or paste an image URL first.';
       render();
       return;
     }
     void runPhotoScan({ url });
-  });
+  };
+
+  document.getElementById('btn-scan-url')?.addEventListener('click', submitUrl);
+  for (const el of [urlInput, hintInput]) {
+    el?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitUrl();
+      }
+    });
+  }
 }
 
 function wireConfirmModal() {
@@ -1554,8 +1607,34 @@ function wireConfirmModal() {
     };
   });
 
+  const bindDraftNum = (id: string, key: 'kcal' | 'proteinG' | 'fatG' | 'carbsG', intOnly = false) => {
+    document.getElementById(id)?.addEventListener('input', (e) => {
+      const raw = Number((e.target as HTMLInputElement).value);
+      if (Number.isFinite(raw) && raw >= 0) {
+        d[key] = intOnly ? Math.round(raw) : round1(raw);
+      }
+    });
+  };
+  bindDraftNum('draft-kcal', 'kcal', true);
+  bindDraftNum('draft-p', 'proteinG');
+  bindDraftNum('draft-f', 'fatG');
+  bindDraftNum('draft-c', 'carbsG');
+
+  const draftQueryEl = document.getElementById('draft-query') as HTMLInputElement | null;
+  draftQueryEl?.addEventListener('input', () => {
+    d.queryText = draftQueryEl.value;
+    d.name = draftQueryEl.value;
+  });
+  draftQueryEl?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      d.queryText = draftQueryEl.value;
+      void handleAnalyzeTyped(draftQueryEl.value, d.editingId);
+    }
+  });
+
   document.getElementById('btn-recalc')?.addEventListener('click', () => {
-    const q = (document.getElementById('draft-query') as HTMLInputElement).value;
+    const q = draftQueryEl?.value ?? d.queryText;
     d.queryText = q;
     void handleAnalyzeTyped(q, d.editingId);
   });

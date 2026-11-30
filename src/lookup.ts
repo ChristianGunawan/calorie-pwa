@@ -82,16 +82,30 @@ export async function compressPhotoInRam(
 }
 
 export async function tryCompressImageUrlInRam(
-  url: string
+  url: string,
+  fetchImpl: typeof fetch = fetch
 ): Promise<{ dataUrl?: string; directUrl?: string }> {
+  let parsed: URL;
   try {
-    const res = await fetch(url, { mode: 'cors' });
-    if (!res.ok) return { directUrl: url };
+    parsed = new URL(url.trim());
+  } catch {
+    throw new Error('Invalid image URL.');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Only https:// image URLs are supported.');
+  }
+  try {
+    const res = await fetchWithTimeout(parsed.href, { mode: 'cors' }, 8000, fetchImpl);
+    if (!res.ok) return { directUrl: parsed.href };
     const blob = await res.blob();
+    if (blob.type && !blob.type.startsWith('image/')) {
+      throw new Error('URL does not point to an image.');
+    }
     const dataUrl = await compressPhotoInRam(blob);
     return { dataUrl };
-  } catch {
-    return { directUrl: url };
+  } catch (err) {
+    if (err instanceof Error && err.message === 'URL does not point to an image.') throw err;
+    return { directUrl: parsed.href };
   }
 }
 
@@ -127,7 +141,8 @@ export async function searchTier2Apis(
 ): Promise<FoodCandidate[]> {
   const q = query.trim();
   if (!q) return [];
-  const results: FoodCandidate[] = [];
+  const usdaResults: FoodCandidate[] = [];
+  const offResults: FoodCandidate[] = [];
 
   const usdaTask = (async () => {
     try {
@@ -138,8 +153,6 @@ export async function searchTier2Apis(
         foods?: Array<{
           fdcId: number;
           description: string;
-          servingSize?: number;
-          servingSizeUnit?: string;
           foodNutrients?: Array<{ nutrientId: number; value: number }>;
         }>;
       };
@@ -147,10 +160,10 @@ export async function searchTier2Apis(
         const byId = new Map((f.foodNutrients ?? []).map((n) => [n.nutrientId, Number(n.value) || 0]));
         const kcal = Math.round(byId.get(1008) ?? 0);
         if (kcal <= 0) continue;
-        results.push({
+        usdaResults.push({
           id: `usda-${f.fdcId}`,
           name: f.description,
-          servingLabel: f.servingSize ? `${f.servingSize}${f.servingSizeUnit ?? 'g'}` : '100g',
+          servingLabel: '100g',
           kcal,
           proteinG: round1(byId.get(1003) ?? 0),
           fatG: round1(byId.get(1004) ?? 0),
@@ -176,7 +189,7 @@ export async function searchTier2Apis(
         .filter((c): c is string => Boolean(c))
         .slice(0, 2);
 
-      await Promise.all(
+      await Promise.allSettled(
         topCodes.map(async (code) => {
           const prodUrl = `https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(code)}.json?fields=product_name,brands,nutriments,serving_size`;
           const prodRes = await fetchWithTimeout(prodUrl, undefined, 4500, fetchImpl);
@@ -191,10 +204,10 @@ export async function searchTier2Apis(
           };
           const p = prodData.product;
           if (!p?.nutriments) return;
-          const preferServing = p.nutriments['energy-kcal_serving'] != null;
+          const preferServing = Number(p.nutriments['energy-kcal_serving']) > 0;
           const kcal = Math.round(normalizeOffNutriment(p.nutriments, 'energy-kcal', preferServing));
           if (kcal <= 0) return;
-          results.push({
+          offResults.push({
             id: `off-${code}`,
             name: p.brands ? `${p.product_name ?? q} (${p.brands})` : p.product_name ?? q,
             servingLabel: preferServing && p.serving_size ? p.serving_size : '100g',
@@ -212,12 +225,13 @@ export async function searchTier2Apis(
   })();
 
   await Promise.all([usdaTask, offTask]);
-  return results;
+  return [...usdaResults, ...offResults];
 }
 
 function extractJsonObject(rawText: string): Record<string, unknown> {
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(rawText);
-  const candidate = fenced ? fenced[1] : rawText;
+  const withoutThink = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '');
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(withoutThink);
+  const candidate = fenced ? fenced[1] : withoutThink;
   const start = candidate.indexOf('{');
   const end = candidate.lastIndexOf('}');
   if (start === -1 || end === -1 || end <= start) {
@@ -264,9 +278,10 @@ function buildAiMessages(params: { text?: string; imageUrlOrData?: string; photo
 
 function parseAiMealContent(content: string, source: 'groq' | 'siliconflow'): AiParsedMeal {
   const parsed = extractJsonObject(content);
-  const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
-  const items: MealSubItem[] = rawItems.map((raw, idx) => {
-    const obj = raw as Record<string, unknown>;
+  const rawItems = (Array.isArray(parsed.items) ? parsed.items : []).filter(
+    (raw): raw is Record<string, unknown> => Boolean(raw && typeof raw === 'object')
+  );
+  const items: MealSubItem[] = rawItems.map((obj, idx) => {
     const name = String(obj.name ?? `Item ${idx + 1}`);
     const cand: FoodCandidate = {
       id: `${source}-${Date.now()}-${idx}`,
@@ -292,7 +307,7 @@ function parseAiMealContent(content: string, source: 'groq' | 'siliconflow'): Ai
   }
 
   return {
-    mealName: String(parsed.mealName ?? items.map((i) => i.selected.name).join(' + ')),
+    mealName: String(parsed.mealName ?? '').trim() || items.map((i) => i.selected.name).join(' + '),
     source,
     items,
   };
@@ -407,6 +422,7 @@ export async function resolveTypedMeal(
   }
 
   let aiError: string | undefined;
+  let aiSolvedUnmatched = false;
   if (unmatchedParts.length > 0 && !deps.skipRemote) {
     try {
       const aiRes = await analyzeWithAiWaterfall({
@@ -419,9 +435,35 @@ export async function resolveTypedMeal(
         deps.onCacheLearn?.(item.selected);
         subItems.push(item);
       }
+      aiSolvedUnmatched = true;
     } catch (err) {
       aiError = err instanceof Error ? err.message : 'Lookup failed';
     }
+  }
+
+  if (!aiSolvedUnmatched && unmatchedParts.length > 0) {
+    for (let uIdx = 0; uIdx < unmatchedParts.length; uIdx++) {
+      const uPart = unmatchedParts[uIdx];
+      const { qty, cleanQuery } = extractLeadingQuantity(uPart);
+      const fallback: FoodCandidate = {
+        id: `manual-${Date.now()}-${uIdx}`,
+        name: cleanQuery || uPart,
+        servingLabel: '1 serving',
+        kcal: 0,
+        proteinG: 0,
+        fatG: 0,
+        carbsG: 0,
+        source: 'manual',
+      };
+      subItems.push({
+        id: `part-manual-${uIdx}-${Date.now()}`,
+        query: uPart,
+        selected: fallback,
+        qty,
+        candidates: [fallback],
+      });
+    }
+    usedSources.add('manual');
   }
 
   if (subItems.length === 0) {

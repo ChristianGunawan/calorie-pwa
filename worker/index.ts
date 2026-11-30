@@ -126,19 +126,68 @@ function isSameOriginPost(req: Request, url: URL): boolean {
   return true;
 }
 
+function isSafePublicHttpsUrl(raw: string): boolean {
+  if (raw.length > 2048 || !raw.toLowerCase().startsWith('https://')) return false;
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'https:' || u.username || u.password) return false;
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+    return false;
+  }
+  if (
+    host === '::1' ||
+    host === '0:0:0:0:0:0:0:1' ||
+    host.startsWith('fc') ||
+    host.startsWith('fd') ||
+    host.startsWith('fe80:')
+  ) {
+    return false;
+  }
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (v4) {
+    const [, a, b] = v4.map(Number);
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function validateAiMessages(messages: unknown): boolean {
   if (!Array.isArray(messages) || messages.length === 0 || messages.length > 6) return false;
   for (const msg of messages) {
     if (!msg || typeof msg !== 'object') return false;
+    const role = (msg as { role?: unknown }).role;
+    if (role !== 'system' && role !== 'user' && role !== 'assistant') return false;
     const content = (msg as { content?: unknown }).content;
-    if (typeof content === 'string') continue;
-    if (!Array.isArray(content)) return false;
+    if (typeof content === 'string') {
+      if (content.length > 12_000) return false;
+      continue;
+    }
+    if (!Array.isArray(content) || content.length === 0 || content.length > 8) return false;
     for (const part of content) {
       if (!part || typeof part !== 'object') return false;
-      const p = part as { type?: string; image_url?: { url?: string } };
-      if (p.type === 'image_url') {
+      const p = part as { type?: unknown; text?: unknown; image_url?: { url?: unknown } };
+      if (p.type === 'text') {
+        if (typeof p.text !== 'string' || p.text.length > 8_000) return false;
+      } else if (p.type === 'image_url') {
         const u = p.image_url?.url;
         if (typeof u !== 'string' || !IMAGE_URL_RE.test(u)) return false;
+        if (u.toLowerCase().startsWith('https://') && !isSafePublicHttpsUrl(u)) return false;
+      } else {
+        return false;
       }
     }
   }
@@ -159,6 +208,7 @@ async function callUpstreamChat(params: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${params.apiKey}`,
     },
+    signal: AbortSignal.timeout(12_000),
     body: JSON.stringify({
       model: params.model,
       messages: params.messages,

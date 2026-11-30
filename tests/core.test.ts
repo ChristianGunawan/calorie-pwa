@@ -14,7 +14,14 @@ import {
   serializeMealsCsv,
   splitComboQuery,
 } from '../src/core.ts';
-import { analyzeWithAiWaterfall, extractPhotoTime, resolveTypedMeal } from '../src/lookup.ts';
+import {
+  analyzeWithAiWaterfall,
+  extractPhotoTime,
+  resolveTypedMeal,
+  searchTier2Apis,
+  setUnlockHook,
+  tryCompressImageUrlInRam,
+} from '../src/lookup.ts';
 import { handleApiRequest, type WorkerEnv } from '../worker/index.ts';
 import type { AppSettings, MealEntry } from '../src/types.ts';
 
@@ -502,5 +509,184 @@ test('Night Recap comprehensive scenario suite (bullets, commas, times, slots, q
   // "lawson onigiri" still matches Konbini Onigiri preset cleanly
   const onigiriHits = searchLocalFoods('lawson onigiri', [], [], 6, true);
   assert.ok(onigiriHits.some((h) => h.name.includes('Onigiri')));
+});
+
+test('Analyze parser: strips <think> braces, fenced JSON, null items, empty mealName, and throws on 0 items', async () => {
+  const res = await analyzeWithAiWaterfall({
+    text: 'mystery bento',
+    settings: baseSettings,
+    fetchImpl: (async () =>
+      new Response(
+        JSON.stringify({
+          source: 'groq',
+          content:
+            '<think>Ignore {bad: json} here</think>\n```json\n{"mealName":"  ","items":[null,{"name":"Bento","servingLabel":"1 box","qty":1,"kcal":650,"proteinG":28,"fatG":20,"carbsG":88}]}\n```',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch,
+  });
+  assert.equal(res.mealName, 'Bento');
+  assert.equal(res.items[0].selected.kcal, 650);
+
+  await assert.rejects(
+    analyzeWithAiWaterfall({
+      text: 'nothing',
+      settings: baseSettings,
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ source: 'groq', content: '{"mealName":"X","items":[]}' }), {
+          status: 200,
+        })) as typeof fetch,
+    }),
+    /zero food items/
+  );
+});
+
+test('Tier 2 USDA 100g & OpenFoodFacts empty serving fallback + partial combo preserves manual fallback', async () => {
+  const t2 = await searchTier2Apis('greek yogurt', (async (url: string | URL | Request) => {
+    const u = String(url);
+    if (u.includes('api.nal.usda.gov')) {
+      return new Response(
+        JSON.stringify({
+          foods: [
+            {
+              fdcId: 42,
+              description: 'Greek Yogurt',
+              servingSize: 170,
+              servingSizeUnit: 'g',
+              foodNutrients: [
+                { nutrientId: 1008, value: 97 },
+                { nutrientId: 1003, value: 9 },
+                { nutrientId: 1004, value: 5 },
+                { nutrientId: 1005, value: 4 },
+              ],
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes('search.openfoodfacts.org')) {
+      return new Response(JSON.stringify({ hits: [{ code: '12345' }] }), { status: 200 });
+    }
+    return new Response(
+      JSON.stringify({
+        product: {
+          product_name: 'Plain Yogurt',
+          brands: 'BrandX',
+          serving_size: '150g',
+          nutriments: {
+            'energy-kcal_serving': '',
+            'energy-kcal_100g': 65,
+            proteins_100g: 4.5,
+            fat_100g: 3.2,
+            carbohydrates_100g: 4.8,
+          },
+        },
+      }),
+      { status: 200 }
+    );
+  }) as typeof fetch);
+
+  const usda = t2.find((x) => x.source === 'usda');
+  const off = t2.find((x) => x.source === 'off');
+  assert.equal(usda?.servingLabel, '100g');
+  assert.equal(off?.servingLabel, '100g');
+  assert.equal(off?.kcal, 65);
+
+  // Partial combo: 1 local preset + 1 unmatched dish when remote fails -> preserves unmatched manual item
+  const combo = await resolveTypedMeal('yoshinoya + mysterious zaru', {
+    cache: [],
+    tempoTuples: [],
+    settings: baseSettings,
+    fetchImpl: (async () => new Response(JSON.stringify({ error: 'down' }), { status: 502 })) as typeof fetch,
+  });
+  assert.equal(combo.items.length, 2);
+  assert.equal(combo.items[1].selected.source, 'manual');
+  assert.equal(combo.items[1].selected.name, 'mysterious zaru');
+  assert.ok(combo.aiError);
+});
+
+test('Photo Scan & AI security: 401 unlock retry + photoHint, http:// block, lastModified time, Worker 413/400 SSRF', async () => {
+  let aiCalls = 0;
+  setUnlockHook(async () => true);
+  try {
+    const retried = await analyzeWithAiWaterfall({
+      imageUrlOrData: 'https://cdn.example.com/meal.jpg',
+      photoHint: 'left half soup',
+      settings: baseSettings,
+      fetchImpl: (async (_u: string | URL | Request, init?: RequestInit) => {
+        aiCalls++;
+        const sent = JSON.parse(String(init?.body)) as { messages: Array<{ content: unknown }> };
+        assert.ok(JSON.stringify(sent.messages).includes('left half soup'));
+        if (aiCalls === 1) return new Response(JSON.stringify({ error: 'locked' }), { status: 401 });
+        return new Response(
+          JSON.stringify({
+            source: 'groq',
+            content: '{"mealName":"Soup","items":[{"name":"Soup","servingLabel":"1 bowl","qty":1,"kcal":180,"proteinG":8,"fatG":5,"carbsG":24}]}',
+          }),
+          { status: 200 }
+        );
+      }) as typeof fetch,
+    });
+    assert.equal(aiCalls, 2);
+    assert.equal(retried.mealName, 'Soup');
+  } finally {
+    setUnlockHook(async () => false);
+  }
+
+  await assert.rejects(tryCompressImageUrlInRam('http://example.com/a.jpg'), /https:\/\//);
+  await assert.rejects(tryCompressImageUrlInRam('not a url'), /Invalid image URL/);
+
+  const fixedTs = new Date(2026, 10, 30, 18, 45, 0).getTime();
+  assert.equal(await extractPhotoTime({ slice: () => new Blob(['no-exif']), lastModified: fixedTs }), '18:45');
+
+  const origin = 'https://staging-calorie-pwa.gunawancg111.workers.dev';
+  const env: WorkerEnv = { APP_PASSCODE: 'secret-1234', GROQ_API_KEY: 'gsk-x' };
+  const unlock = await handleApiRequest(
+    new Request(`${origin}/api/unlock`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passcode: 'secret-1234' }),
+    }),
+    env
+  );
+  const cookie = (unlock.headers.get('set-cookie') ?? '').split(';')[0];
+
+  // >1.5MB -> 413
+  const bigRes = await handleApiRequest(
+    new Request(`${origin}/api/ai`, {
+      method: 'POST',
+      headers: { Origin: origin, Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'x'.repeat(1_550_000) }] }),
+    }),
+    env
+  );
+  assert.equal(bigRes.status, 413);
+
+  // Invalid role -> 400
+  const badRole = await handleApiRequest(
+    new Request(`${origin}/api/ai`, {
+      method: 'POST',
+      headers: { Origin: origin, Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages: [{ role: 'tool', content: 'hi' }] }),
+    }),
+    env
+  );
+  assert.equal(badRole.status, 400);
+
+  // SSRF / http image_url -> 400
+  for (const badUrl of ['http://example.com/a.jpg', 'https://127.0.0.1/a.jpg', 'https://localhost/a.jpg']) {
+    const ssrfRes = await handleApiRequest(
+      new Request(`${origin}/api/ai`, {
+        method: 'POST',
+        headers: { Origin: origin, Cookie: cookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: badUrl } }] }],
+        }),
+      }),
+      env
+    );
+    assert.equal(ssrfRes.status, 400, `Expected 400 for ${badUrl}`);
+  }
 });
 
