@@ -4,8 +4,10 @@ import {
   computeTargetBreakdown,
   computeTargets,
   evaluateBudgetWarnings,
+  extractLeadingQuantity,
   parseMealsCsv,
   parseRecapLine,
+  parseRecapText,
   partitionMealsBy30Days,
   recomputeMealTotals,
   searchLocalFoods,
@@ -400,4 +402,19 @@ test('computeTargetBreakdown updates bmr, tdee, kcal and macros when age, sex, h
   assert.equal(r0.floorApplied, false);
 });
 
+test('parseRecapText splits comma-separated meals with evening snack detection and extractLeadingQuantity strips pcs of', () => {
+  assert.deepEqual(extractLeadingQuantity('2 pcs of apple'), {
+    qty: 2,
+    cleanQuery: 'apple',
+  });
 
+  const parsed = parseRecapText(
+    'lunch roast beef and rice, snack 2 pcs of apple, evening banmiyan fried rice, snack lawson onigiri and lawson karaage'
+  );
+  assert.deepEqual(parsed, [
+    { time: '12:30', cleanFoodQuery: 'roast beef and rice' },
+    { time: '15:30', cleanFoodQuery: '2 pcs of apple' },
+    { time: '19:00', cleanFoodQuery: 'banmiyan fried rice' },
+    { time: '22:00', cleanFoodQuery: 'lawson onigiri and lawson karaage' },
+  ]);
+});

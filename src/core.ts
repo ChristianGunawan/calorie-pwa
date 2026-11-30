@@ -239,7 +239,10 @@ export function extractLeadingQuantity(part: string): { qty: number; cleanQuery:
   if (!match) return { qty: 1, cleanQuery: trimmed };
   const qty = Number(match[1]);
   if (!Number.isFinite(qty) || qty <= 0 || qty > 50) return { qty: 1, cleanQuery: trimmed };
-  return { qty, cleanQuery: match[2].trim() };
+  const rest = match[2]
+    .replace(/^(?:pcs?|pieces?|slices?|bowls?|cups?|plates?|packs?|bottles?|cans?)\s+(?:of\s+)?/i, '')
+    .trim();
+  return { qty, cleanQuery: rest || match[2].trim() };
 }
 
 /**
@@ -627,6 +630,32 @@ export function parseRecapLine(
   }
 
   return line ? { time, cleanFoodQuery: line } : null;
+}
+
+/** Splits multi-line or comma/semicolon-separated Night Recap text into timed meal queries. */
+export function parseRecapText(
+  rawText: string
+): Array<{ time: string; cleanFoodQuery: string }> {
+  const chunks = rawText
+    .split(/(?:\r?\n|;|,)+/)
+    .map((c) => c.trim())
+    .filter(Boolean);
+  const out: Array<{ time: string; cleanFoodQuery: string }> = [];
+  let lastTime = '';
+  for (const chunk of chunks) {
+    const bareEveningSnack =
+      /^(?:\d+[.)]\s+|[-*•]\s*)?snack\b/i.test(chunk) &&
+      !/^(?:\d+[.)]\s+|[-*•]\s*)?(?:snack\s+morning|morning\s+snack|am\s+snack|afternoon\s+snack|pm\s+snack)/i.test(
+        chunk
+      ) &&
+      lastTime >= '18:00';
+    const parsed = parseRecapLine(chunk, lastTime || '15:30');
+    if (!parsed) continue;
+    if (bareEveningSnack) parsed.time = '22:00';
+    lastTime = parsed.time;
+    out.push(parsed);
+  }
+  return out;
 }
 
 export function partitionMealsBy30Days(

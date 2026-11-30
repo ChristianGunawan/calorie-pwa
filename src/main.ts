@@ -4,7 +4,7 @@ import {
   computeTargetBreakdown,
   currentTimeStr,
   evaluateBudgetWarnings,
-  parseRecapLine,
+  parseRecapText,
   round1,
   searchLocalFoods,
   serializeMealsCsv,
@@ -1003,6 +1003,18 @@ function renderRecapModal(): string {
                           </select>`
                         : `<input type="text" data-ritem-name="${idx}" value="${esc(row.name)}" style="margin-bottom:6px;min-height:38px;padding:6px 10px;font-size:14px" />`
                     }
+                    ${
+                      row.items.length > 1
+                        ? `<div class="muted num" style="margin-bottom:6px;line-height:1.4">
+                            ${row.items
+                              .map(
+                                (it) =>
+                                  `• ${it.qty !== 1 ? `${it.qty}× ` : ''}${esc(it.selected.name)} (${Math.round(it.selected.kcal * it.qty)} kcal · P ${round1(it.selected.proteinG * it.qty)}g · F ${round1(it.selected.fatG * it.qty)}g · C ${round1(it.selected.carbsG * it.qty)}g)`
+                              )
+                              .join('<br/>')}
+                          </div>`
+                        : ''
+                    }
                     <div class="row-between">
                       <div class="chips">
                         ${[0.5, 1, 1.5]
@@ -1718,10 +1730,7 @@ function wireRecapModal() {
     document.getElementById('btn-recap-analyze')?.addEventListener('click', async () => {
       const textEl = document.getElementById('recap-text') as HTMLTextAreaElement | null;
       if (textEl) state.recapText = textEl.value;
-      const lines = state.recapText
-        .split(/\r?\n/)
-        .map((l) => parseRecapLine(l))
-        .filter((x): x is { time: string; cleanFoodQuery: string } => Boolean(x));
+      const lines = parseRecapText(state.recapText);
 
       if (state.recapPhotos.length === 0 && lines.length === 0) {
         state.recapStatus = 'Add at least 1 photo or 1 meal line first.';
