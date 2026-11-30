@@ -1,11 +1,13 @@
+export type SecretBinding = string | { get: () => Promise<string> };
+
 export interface WorkerEnv {
-  APP_PASSCODE?: string;
-  GROQ_API_KEY?: string;
-  SILICONFLOW_API_KEY?: string;
-  SILICONFLOW_URL?: string;
-  SILICONFLOW_MODEL?: string;
-  GITHUB_TOKEN?: string;
-  GIST_ID?: string;
+  APP_PASSCODE?: SecretBinding;
+  GROQ_API_KEY?: SecretBinding;
+  SILICONFLOW_API_KEY?: SecretBinding;
+  SILICONFLOW_URL?: SecretBinding;
+  SILICONFLOW_MODEL?: SecretBinding;
+  GITHUB_TOKEN?: SecretBinding;
+  GIST_ID?: SecretBinding;
   ASSETS?: { fetch: (req: Request) => Promise<Response> };
 }
 
@@ -181,25 +183,55 @@ function githubHeaders(token: string): Record<string, string> {
   };
 }
 
+async function readEnvSecret(env: WorkerEnv, key: string): Promise<string> {
+  const rec = env as unknown as Record<string, unknown>;
+  let raw: unknown = rec[key];
+  if (raw === undefined) {
+    const wanted = key.toLowerCase();
+    for (const [k, v] of Object.entries(rec)) {
+      if (k.trim().toLowerCase() === wanted) {
+        raw = v;
+        break;
+      }
+    }
+  }
+  if (typeof raw === 'string') return raw.trim();
+  if (raw && typeof raw === 'object' && 'get' in raw && typeof (raw as { get: unknown }).get === 'function') {
+    try {
+      const val = await (raw as { get: () => Promise<string> }).get();
+      return typeof val === 'string' ? val.trim() : '';
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
 export async function handleApiRequest(
   req: Request,
   env: WorkerEnv,
   fetchImpl: typeof fetch = fetch
 ): Promise<Response> {
   const url = new URL(req.url);
-  const passcode = env.APP_PASSCODE?.trim();
+  const passcode = await readEnvSecret(env, 'APP_PASSCODE');
 
   if (req.method === 'GET' && url.pathname === '/api/status') {
     const token = readCookie(req, COOKIE_NAME);
     const authenticated = await verifySessionToken(token, passcode);
-    const serverGistId = env.GIST_ID?.trim() ?? '';
+    const [groqKey, sfKey, ghToken, serverGistId] = await Promise.all([
+      readEnvSecret(env, 'GROQ_API_KEY'),
+      readEnvSecret(env, 'SILICONFLOW_API_KEY'),
+      readEnvSecret(env, 'GITHUB_TOKEN'),
+      readEnvSecret(env, 'GIST_ID'),
+    ]);
     return jsonResponse({
       passcodeConfigured: Boolean(passcode),
       authenticated,
-      groqConfigured: Boolean(env.GROQ_API_KEY?.trim()),
-      siliconflowConfigured: Boolean(env.SILICONFLOW_API_KEY?.trim()),
-      gistConfigured: Boolean(env.GITHUB_TOKEN?.trim()),
+      groqConfigured: Boolean(groqKey),
+      siliconflowConfigured: Boolean(sfKey),
+      gistConfigured: Boolean(ghToken),
       gistId: authenticated && GIST_ID_RE.test(serverGistId) ? serverGistId : '',
+      bindingCount: Object.keys(env).filter((k) => k !== 'ASSETS').length,
     });
   }
 
@@ -273,8 +305,10 @@ export async function handleApiRequest(
     }
 
     const allowPaidFallback = body.allowPaidFallback === true;
-    const groqKey = env.GROQ_API_KEY?.trim();
-    const sfKey = env.SILICONFLOW_API_KEY?.trim();
+    const groqKey = await readEnvSecret(env, 'GROQ_API_KEY');
+    const sfKey = await readEnvSecret(env, 'SILICONFLOW_API_KEY');
+    const sfUrl = (await readEnvSecret(env, 'SILICONFLOW_URL')) || DEFAULT_SILICONFLOW_URL;
+    const sfModel = (await readEnvSecret(env, 'SILICONFLOW_MODEL')) || DEFAULT_SILICONFLOW_MODEL;
 
     let lastStatus = 503;
     if (groqKey) {
@@ -296,9 +330,9 @@ export async function handleApiRequest(
     if (allowPaidFallback && sfKey) {
       try {
         const res = await callUpstreamChat({
-          url: env.SILICONFLOW_URL?.trim() || DEFAULT_SILICONFLOW_URL,
+          url: sfUrl,
           apiKey: sfKey,
-          model: env.SILICONFLOW_MODEL?.trim() || DEFAULT_SILICONFLOW_MODEL,
+          model: sfModel,
           messages: body.messages as unknown[],
           fetchImpl,
         });
@@ -319,7 +353,7 @@ export async function handleApiRequest(
   }
 
   if (url.pathname === '/api/gist') {
-    const ghToken = env.GITHUB_TOKEN?.trim();
+    const ghToken = await readEnvSecret(env, 'GITHUB_TOKEN');
     if (!ghToken) {
       return jsonResponse({ error: 'GITHUB_TOKEN is not configured in server secrets.' }, 503);
     }
@@ -360,7 +394,7 @@ export async function handleApiRequest(
       return jsonResponse({ content: await res.text() }, 200);
     }
 
-    const targetId = (body.gistId || env.GIST_ID || '').trim();
+    const targetId = (body.gistId || (await readEnvSecret(env, 'GIST_ID')) || '').trim();
     if (!GIST_ID_RE.test(targetId)) {
       return jsonResponse({ error: 'Invalid Gist ID format' }, 400);
     }

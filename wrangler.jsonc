@@ -2,6 +2,7 @@
   "name": "calorie-pwa",
   "main": "./worker/index.ts",
   "compatibility_date": "2026-11-27",
+  "keep_vars": true,
   "preview_urls": true,
   "previews": {},
   "build": {

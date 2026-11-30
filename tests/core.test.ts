@@ -317,6 +317,15 @@ test('Client AI calls same-origin /api/ai proxy and Worker handles Groq -> Silic
     env
   );
   assert.equal(ssrfGist.status, 400);
+
+  // 6. Secrets Store binding ({ get() }) works identically to string secrets
+  const storeStatus = await handleApiRequest(
+    new Request(`${origin}/api/status`),
+    { APP_PASSCODE: { async get() { return 'secret-1234'; } } }
+  );
+  const storeJson = (await storeStatus.json()) as { passcodeConfigured: boolean; bindingCount: number };
+  assert.equal(storeJson.passcodeConfigured, true);
+  assert.equal(storeJson.bindingCount, 1);
 });
 
 test('Night Recap parses meal slots/times and resolves yoshinoya+onsen egg, 7/11 apple, sakura udon', async () => {
