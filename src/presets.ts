@@ -409,7 +409,7 @@ export const PRESET_FOODS: PresetFood[] = [
   {
     id: 'jp-711-salad-chicken',
     name: '7-Eleven Salad Chicken (Plain)',
-    aliases: ['7-eleven', '711', 'lawson', 'familymart', 'salad chicken', 'konbini chicken'],
+    aliases: ['salad chicken', 'konbini chicken'],
     servingLabel: '1 pack (110g)',
     kcal: 114,
     proteinG: 24.1,
@@ -419,7 +419,7 @@ export const PRESET_FOODS: PresetFood[] = [
   {
     id: 'jp-onigiri-salmon',
     name: 'Konbini Salmon Onigiri',
-    aliases: ['onigiri', 'salmon onigiri', '7-eleven', 'lawson', 'familymart'],
+    aliases: ['onigiri', 'salmon onigiri'],
     servingLabel: '1 rice ball',
     kcal: 178,
     proteinG: 4.9,
@@ -429,7 +429,7 @@ export const PRESET_FOODS: PresetFood[] = [
   {
     id: 'jp-onigiri-tuna',
     name: 'Konbini Tuna Mayo Onigiri',
-    aliases: ['onigiri', 'tuna mayo', 'tuna onigiri', '7-eleven', 'lawson', 'familymart'],
+    aliases: ['onigiri', 'tuna mayo', 'tuna onigiri'],
     servingLabel: '1 rice ball',
     kcal: 225,
     proteinG: 5.2,

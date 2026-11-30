@@ -418,3 +418,89 @@ test('parseRecapText splits comma-separated meals with evening snack detection a
     { time: '22:00', cleanFoodQuery: 'lawson onigiri and lawson karaage' },
   ]);
 });
+
+test('Night Recap comprehensive scenario suite (bullets, commas, times, slots, qty, punctuation, anti-hijack)', async () => {
+  // TC01: Newlines + mixed bullets
+  assert.deepEqual(
+    parseRecapText('1. morning: oatmeal\n- lunch: chicken rice\n• dinner: ramen'),
+    [
+      { time: '08:00', cleanFoodQuery: 'oatmeal' },
+      { time: '12:30', cleanFoodQuery: 'chicken rice' },
+      { time: '19:00', cleanFoodQuery: 'ramen' },
+    ]
+  );
+
+  // TC02: Context-aware comma split (keeps single-meal ingredient commas & 1,000 numbers intact)
+  assert.deepEqual(
+    parseRecapText('lunch chicken, rice, egg; dinner 1,000 kcal bento, late milk'),
+    [
+      { time: '12:30', cleanFoodQuery: 'chicken, rice, egg' },
+      { time: '19:00', cleanFoodQuery: '1,000 kcal bento' },
+      { time: '22:00', cleanFoodQuery: 'milk' },
+    ]
+  );
+  assert.deepEqual(splitComboQuery('1,000 kcal bento & miso soup'), ['1,000 kcal bento', 'miso soup']);
+
+  // TC03 & TC04: 24h, dotted 12h, and colonless 12h times
+  assert.deepEqual(
+    parseRecapText('07:45 coffee\n14:30 protein bar\n8.15pm chicken\n9am latte\n7pm gyudon\n12pm salad'),
+    [
+      { time: '07:45', cleanFoodQuery: 'coffee' },
+      { time: '14:30', cleanFoodQuery: 'protein bar' },
+      { time: '20:15', cleanFoodQuery: 'chicken' },
+      { time: '09:00', cleanFoodQuery: 'latte' },
+      { time: '19:00', cleanFoodQuery: 'gyudon' },
+      { time: '12:00', cleanFoodQuery: 'salad' },
+    ]
+  );
+
+  // TC05 & TC06: Repeated slots (AM/PM/post-dinner snacks, brunch, midnight) + untimed inherit
+  assert.deepEqual(
+    parseRecapText(
+      'morning eggs\nsnack banana\nbrunch toast\nlunch udon\ngreen tea\nsnack yogurt\ndinner salmon\nsnack onigiri\nevening snack pudding\nmidnight milk'
+    ),
+    [
+      { time: '08:00', cleanFoodQuery: 'eggs' },
+      { time: '10:30', cleanFoodQuery: 'banana' },
+      { time: '11:00', cleanFoodQuery: 'toast' },
+      { time: '12:30', cleanFoodQuery: 'udon' },
+      { time: '12:30', cleanFoodQuery: 'green tea' },
+      { time: '15:30', cleanFoodQuery: 'yogurt' },
+      { time: '19:00', cleanFoodQuery: 'salmon' },
+      { time: '22:00', cleanFoodQuery: 'onigiri' },
+      { time: '22:00', cleanFoodQuery: 'pudding' },
+      { time: '22:00', cleanFoodQuery: 'milk' },
+    ]
+  );
+
+  // TC07 & TC08 & TC09: Quantities (half bowl, 1/2, 2×, 1.5x) & connectors (&)
+  assert.deepEqual(extractLeadingQuantity('half bowl rice'), { qty: 0.5, cleanQuery: 'rice' });
+  assert.deepEqual(extractLeadingQuantity('1/2 rice'), { qty: 0.5, cleanQuery: 'rice' });
+  assert.deepEqual(extractLeadingQuantity('2× Egg'), { qty: 2, cleanQuery: 'Egg' });
+  assert.deepEqual(extractLeadingQuantity('1.5x rice'), { qty: 1.5, cleanQuery: 'rice' });
+  assert.deepEqual(splitComboQuery('beef & rice'), ['beef', 'rice']);
+
+  // TC13: Punctuation-only / emoji noise ignored, smart quotes & trailing periods cleaned
+  assert.deepEqual(parseRecapText('---\n...\n🍔🔥\n“ramen”\nlunch ramen.'), [
+    { time: '15:30', cleanFoodQuery: 'ramen' },
+    { time: '12:30', cleanFoodQuery: 'ramen' },
+  ]);
+
+  // TC11 Anti-hijack: "lawson karaage" must NOT hit 7-Eleven Salad Chicken; unlisted multi-word dish must NOT hit 1-word tempo tuple
+  const lawsonHits = searchLocalFoods('lawson karaage', [], [], 6, true);
+  assert.equal(lawsonHits.length, 0);
+
+  const tempoStrictHits = searchLocalFoods(
+    'banmiyan fried rice',
+    [],
+    [['Rice cracker', 380, 7, 2, 82]],
+    6,
+    true
+  );
+  assert.equal(tempoStrictHits.some((h) => h.id === 'tempo-0'), false);
+
+  // "lawson onigiri" still matches Konbini Onigiri preset cleanly
+  const onigiriHits = searchLocalFoods('lawson onigiri', [], [], 6, true);
+  assert.ok(onigiriHits.some((h) => h.name.includes('Onigiri')));
+});
+

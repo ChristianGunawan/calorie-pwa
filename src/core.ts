@@ -199,7 +199,7 @@ const TOKEN_SYNONYMS: Record<string, string[]> = {
   eggs: ['egg'],
 };
 
-function scoreTokens(queryTokens: string[], text: string): number {
+function scoreTokens(queryTokens: string[], text: string, minMatched = 1): number {
   const hay = normalizeText(text);
   if (!hay) return 0;
   const hayWords = new Set(hay.split(' '));
@@ -228,21 +228,43 @@ function scoreTokens(queryTokens: string[], text: string): number {
       score += 8;
     }
   }
-  if (matched === 0) return 0;
+  if (matched === 0 || matched < minMatched) return 0;
   if (matched === queryTokens.length) score += 20;
   return score;
 }
 
+const CONTAINER_FILLER_RE =
+  /^(?:pcs?|pieces?|slices?|bowls?|cups?|plates?|packs?|bottles?|cans?)\s+(?:of\s+)?/i;
+
 export function extractLeadingQuantity(part: string): { qty: number; cleanQuery: string } {
   const trimmed = part.trim();
-  const match = /^(\d+(?:\.\d+)?)\s*x?\s+(.+)$/i.exec(trimmed);
-  if (!match) return { qty: 1, cleanQuery: trimmed };
-  const qty = Number(match[1]);
-  if (!Number.isFinite(qty) || qty <= 0 || qty > 50) return { qty: 1, cleanQuery: trimmed };
-  const rest = match[2]
-    .replace(/^(?:pcs?|pieces?|slices?|bowls?|cups?|plates?|packs?|bottles?|cans?)\s+(?:of\s+)?/i, '')
-    .trim();
-  return { qty, cleanQuery: rest || match[2].trim() };
+  let qty = 1;
+  let body = '';
+
+  const halfMatch = /^half\b(?:\s+(?:a|an|of))?\s+(.+)$/i.exec(trimmed);
+  const fracMatch = /^(\d+)\s*\/\s*(\d+)\s+(.+)$/.exec(trimmed);
+  const numMatch = /^(\d+(?:\.\d+)?)\s*[x×]?\s+(.+)$/i.exec(trimmed);
+
+  if (halfMatch) {
+    qty = 0.5;
+    body = halfMatch[1];
+  } else if (fracMatch) {
+    const den = Number(fracMatch[2]);
+    const val = den > 0 ? Number(fracMatch[1]) / den : 0;
+    if (!Number.isFinite(val) || val <= 0 || val > 50) return { qty: 1, cleanQuery: trimmed };
+    qty = Math.round(val * 100) / 100;
+    body = fracMatch[3];
+  } else if (numMatch) {
+    const val = Number(numMatch[1]);
+    if (!Number.isFinite(val) || val <= 0 || val > 50) return { qty: 1, cleanQuery: trimmed };
+    qty = val;
+    body = numMatch[2];
+  } else {
+    return { qty: 1, cleanQuery: trimmed };
+  }
+
+  const rest = body.replace(CONTAINER_FILLER_RE, '').trim();
+  return { qty, cleanQuery: rest || body.trim() };
 }
 
 /**
@@ -253,7 +275,8 @@ export function searchLocalFoods(
   rawQuery: string,
   cache: FoodCandidate[],
   tempoTuples: CompactFoodTuple[],
-  limit = 6
+  limit = 6,
+  strict = false
 ): FoodCandidate[] {
   const { cleanQuery } = extractLeadingQuantity(rawQuery);
   const qNorm = normalizeText(cleanQuery);
@@ -278,9 +301,10 @@ export function searchLocalFoods(
   }
 
   // ponytail: linear scan over 7,795 tuples takes ~1.5ms on mobile JS; upgrade to trigram index if >50k items.
+  const minTempo = strict ? Math.min(2, qTokens.length) : 1;
   for (let i = 0; i < tempoTuples.length; i++) {
     const [name, kcal, proteinG, fatG, carbsG] = tempoTuples[i];
-    const score = scoreTokens(qTokens, name);
+    const score = scoreTokens(qTokens, name, minTempo);
     if (score >= 18) {
       scored.push({
         score,
@@ -481,7 +505,7 @@ export function splitComboQuery(rawQuery: string): string[] {
   if (!cleaned) return [];
 
   const explicitParts = cleaned
-    .split(/\s*(?:\+|,|;|\bplus\b|\band\b|\bwith\b)\s*/i)
+    .split(/\s*(?:\+|&|(?<!\d),(?!\d)|;|\bplus\b|\band\b|\bwith\b)\s*/i)
     .map((p) => p.trim())
     .filter(Boolean);
 
@@ -578,17 +602,18 @@ export function parseMealsCsv(csv: string): MealEntry[] {
 
 const RECAP_SLOT_PATTERNS: Array<{ re: RegExp; time: string }> = [
   { re: /^(?:snack\s+morning|morning\s+snack|am\s+snack)\b/i, time: '10:30' },
-  { re: /^(?:afternoon\s+snack|pm\s+snack|evening\s+snack)\b/i, time: '15:30' },
+  { re: /^(?:afternoon\s+snack|pm\s+snack|afternoon|tea(?:\s+time)?)\b/i, time: '15:30' },
+  { re: /^(?:evening\s+snack|midnight(?:\s+snack)?|late\s*night|late|supper|night)\b/i, time: '22:00' },
   { re: /^(?:evening\s+lunch|dinner|evening)\b/i, time: '19:00' },
   { re: /^(?:morning|breakfast)\b/i, time: '08:00' },
+  { re: /^(?:brunch)\b/i, time: '11:00' },
   { re: /^(?:lunch)\b/i, time: '12:30' },
   { re: /^(?:snack)\b/i, time: '15:30' },
-  { re: /^(?:late\s*night|late|supper|night)\b/i, time: '22:00' },
 ];
 
 /**
  * Parses a single Night Recap line into an inferred 24h time and clean food query.
- * Supports numbered bullets, explicit times ("15:30: ..."), and meal slot words.
+ * Supports numbered bullets, 24h/12h times ("15:30", "8.15pm", "9am"), and meal slot words.
  */
 export function parseRecapLine(
   rawLine: string,
@@ -598,11 +623,11 @@ export function parseRecapLine(
   if (!line) return null;
 
   let time = defaultTime;
-  const timeMatch = /^(\d{1,2})[:.](\d{2})\s*(am|pm)?\b/i.exec(line);
+  const timeMatch = /^(\d{1,2})(?:[:.](\d{2})\s*(am|pm)?|\s*(am|pm))\b/i.exec(line);
   if (timeMatch) {
     let hh = Number(timeMatch[1]);
-    const mm = Number(timeMatch[2]);
-    const ampm = timeMatch[3]?.toLowerCase();
+    const mm = timeMatch[2] ? Number(timeMatch[2]) : 0;
+    const ampm = (timeMatch[3] || timeMatch[4])?.toLowerCase();
     if (ampm === 'pm' && hh < 12) hh += 12;
     if (ampm === 'am' && hh === 12) hh = 0;
     if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
@@ -625,33 +650,46 @@ export function parseRecapLine(
     .replace(/^(?:i\s+(?:ate|eat|had|type|typed|photo|took)\s+|at\s+|from\s+)/i, '')
     .trim();
 
-  if ((line.startsWith('"') && line.endsWith('"')) || (line.startsWith("'") && line.endsWith("'"))) {
+  if (
+    (line.startsWith('"') && line.endsWith('"')) ||
+    (line.startsWith("'") && line.endsWith("'")) ||
+    (line.startsWith('“') && line.endsWith('”')) ||
+    (line.startsWith('‘') && line.endsWith('’'))
+  ) {
     line = line.slice(1, -1).trim();
   }
+  line = line.replace(/[.,!]+$/, '').trim();
 
-  return line ? { time, cleanFoodQuery: line } : null;
+  if (!/[a-z0-9]/i.test(line)) return null;
+  return { time, cleanFoodQuery: line };
 }
 
-/** Splits multi-line or comma/semicolon-separated Night Recap text into timed meal queries. */
+const RECAP_COMMA_SPLIT_RE =
+  /,\s*(?=(?:\d+[.)]\s+|[-*•]\s*)?(?:snack\s+morning|morning\s+snack|am\s+snack|afternoon\s+snack|pm\s+snack|evening\s+snack|evening\s+lunch|midnight(?:\s+snack)?|late\s*night|late|supper|night|dinner|evening|morning|breakfast|brunch|lunch|afternoon|tea(?:\s+time)?|snack|\d{1,2}(?:[:.]\d{2}|\s*(?:am|pm)))\b)/i;
+
+/** Splits multi-line, semicolon, or slot/time-prefixed comma Night Recap text into timed meal queries. */
 export function parseRecapText(
   rawText: string
 ): Array<{ time: string; cleanFoodQuery: string }> {
   const chunks = rawText
-    .split(/(?:\r?\n|;|,)+/)
+    .split(/(?:\r?\n|;)+/)
+    .flatMap((seg) => seg.split(RECAP_COMMA_SPLIT_RE))
     .map((c) => c.trim())
     .filter(Boolean);
   const out: Array<{ time: string; cleanFoodQuery: string }> = [];
   let lastTime = '';
   for (const chunk of chunks) {
-    const bareEveningSnack =
+    const isBareSnack =
       /^(?:\d+[.)]\s+|[-*•]\s*)?snack\b/i.test(chunk) &&
-      !/^(?:\d+[.)]\s+|[-*•]\s*)?(?:snack\s+morning|morning\s+snack|am\s+snack|afternoon\s+snack|pm\s+snack)/i.test(
+      !/^(?:\d+[.)]\s+|[-*•]\s*)?(?:snack\s+morning|morning\s+snack|am\s+snack|afternoon\s+snack|pm\s+snack|evening\s+snack)/i.test(
         chunk
-      ) &&
-      lastTime >= '18:00';
+      );
     const parsed = parseRecapLine(chunk, lastTime || '15:30');
     if (!parsed) continue;
-    if (bareEveningSnack) parsed.time = '22:00';
+    if (isBareSnack && lastTime) {
+      if (lastTime < '12:00') parsed.time = '10:30';
+      else if (lastTime >= '18:00') parsed.time = '22:00';
+    }
     lastTime = parsed.time;
     out.push(parsed);
   }

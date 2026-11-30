@@ -374,7 +374,7 @@ export async function resolveTypedMeal(
   for (let idx = 0; idx < parts.length; idx++) {
     const part = parts[idx];
     const { qty, cleanQuery } = extractLeadingQuantity(part);
-    const localHits = searchLocalFoods(cleanQuery, deps.cache, deps.tempoTuples, 6);
+    const localHits = searchLocalFoods(cleanQuery, deps.cache, deps.tempoTuples, 6, true);
     if (localHits.length > 0) {
       usedSources.add(localHits[0].source);
       subItems.push({
