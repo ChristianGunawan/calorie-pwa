@@ -1249,13 +1249,15 @@ function wireAppEvents() {
     void handleAnalyzeTyped(state.omniText);
   });
 
-  document.getElementById('btn-open-photo')?.addEventListener('click', () => {
+  document.getElementById('btn-open-photo')?.addEventListener('click', async () => {
+    if (!(await ensureUnlocked())) return;
     state.photoStatus = '';
     state.modal = 'photo';
     render();
   });
 
-  document.getElementById('btn-open-recap')?.addEventListener('click', () => {
+  document.getElementById('btn-open-recap')?.addEventListener('click', async () => {
+    if (!(await ensureUnlocked())) return;
     state.recapDate = todayDateStr();
     state.recapStage = 'input';
     state.recapStatus = '';
@@ -1966,9 +1968,15 @@ async function boot() {
 
 void boot();
 
-// Popup unlock: when AI says 401, ask passcode right there (no trip to Settings).
-setUnlockHook(async () => {
-  let msg = 'Enter app passcode';
+// Passcode popup: asked when user taps Photo Scan / Night Recap (before camera), and on any 401.
+async function ensureUnlocked(): Promise<boolean> {
+  state.serverStatus = await fetchServerStatus();
+  if (state.serverStatus.authenticated) return true;
+  if (!state.serverStatus.passcodeConfigured) {
+    window.alert('Server passcode is not set yet (APP_PASSCODE).');
+    return false;
+  }
+  let msg = 'Enter app passcode to use AI';
   for (let i = 0; i < 3; i++) {
     const code = window.prompt(msg);
     if (!code) return false;
@@ -1981,4 +1989,5 @@ setUnlockHook(async () => {
     }
   }
   return false;
-});
+}
+setUnlockHook(ensureUnlocked);
