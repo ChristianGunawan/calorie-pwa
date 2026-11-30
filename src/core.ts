@@ -16,6 +16,15 @@ export const GOAL_OFFSETS: Record<GoalMode, number> = {
   bulk: 300,
 };
 
+export const MEAL_SLOTS = [
+  { id: 'morning', label: 'Morning', time: '08:00' },
+  { id: 'am_snack', label: 'AM Snack', time: '10:30' },
+  { id: 'lunch', label: 'Lunch', time: '12:30' },
+  { id: 'pm_snack', label: 'Snack', time: '15:30' },
+  { id: 'dinner', label: 'Dinner', time: '19:00' },
+  { id: 'late', label: 'Late', time: '22:00' },
+] as const;
+
 export function round1(n: number): number {
   return Math.round((Number(n) || 0) * 10) / 10;
 }
@@ -166,13 +175,21 @@ function scoreTokens(queryTokens: string[], text: string): number {
   let score = 0;
   let matched = 0;
   for (const qt of queryTokens) {
+    if (hayWords.has(qt)) {
+      matched++;
+      score += qt.length >= 3 ? 18 : 12;
+      continue;
+    }
     if (matchesTerm(qt)) {
       matched++;
-      score += qt.length >= 3 ? 12 : 10;
+      score += qt.length >= 3 ? 10 : 8;
       continue;
     }
     const syns = TOKEN_SYNONYMS[qt];
-    if (syns?.some((s) => matchesTerm(s))) {
+    if (syns?.some((s) => hayWords.has(s))) {
+      matched++;
+      score += 12;
+    } else if (syns?.some((s) => matchesTerm(s))) {
       matched++;
       score += 8;
     }
@@ -271,7 +288,7 @@ export function searchLocalFoods(
 }
 
 const BRAND_TOKENS = new Set(['mcd', 'mcdonalds', 'matsuya', 'sukiya', 'yoshinoya']);
-const FILLER_TOKENS = new Set(['combo', 'set', 'meal', 'the', 'a', 'an']);
+const FILLER_TOKENS = new Set(['combo', 'set', 'meal', 'the', 'a', 'an', 'from', 'at']);
 const SIZE_TOKENS = new Set([
   's',
   'm',
@@ -316,6 +333,8 @@ const MENU_ANCHORS: AnchorDef[] = [
   { tokens: ['gyudon'], sizable: true },
   { tokens: ['gyumeshi'], sizable: true },
   { tokens: ['curry'], sizable: true },
+  { tokens: ['udon'], sizable: true },
+  { tokens: ['onsen', 'egg'], sizable: false },
   { tokens: ['ramen'], sizable: false },
   { tokens: ['eggs'], sizable: false },
   { tokens: ['egg'], sizable: false },
@@ -518,6 +537,62 @@ export function parseMealsCsv(csv: string): MealEntry[] {
     });
   }
   return entries;
+}
+
+const RECAP_SLOT_PATTERNS: Array<{ re: RegExp; time: string }> = [
+  { re: /^(?:snack\s+morning|morning\s+snack|am\s+snack)\b/i, time: '10:30' },
+  { re: /^(?:afternoon\s+snack|pm\s+snack|evening\s+snack)\b/i, time: '15:30' },
+  { re: /^(?:evening\s+lunch|dinner|evening)\b/i, time: '19:00' },
+  { re: /^(?:morning|breakfast)\b/i, time: '08:00' },
+  { re: /^(?:lunch)\b/i, time: '12:30' },
+  { re: /^(?:snack)\b/i, time: '15:30' },
+  { re: /^(?:late\s*night|late|supper|night)\b/i, time: '22:00' },
+];
+
+/**
+ * Parses a single Night Recap line into an inferred 24h time and clean food query.
+ * Supports numbered bullets, explicit times ("15:30: ..."), and meal slot words.
+ */
+export function parseRecapLine(
+  rawLine: string,
+  defaultTime = '15:30'
+): { time: string; cleanFoodQuery: string } | null {
+  let line = rawLine.replace(/^\s*(?:\d+[.)]\s+|[-*•]\s*)/, '').trim();
+  if (!line) return null;
+
+  let time = defaultTime;
+  const timeMatch = /^(\d{1,2})[:.](\d{2})\s*(am|pm)?\b/i.exec(line);
+  if (timeMatch) {
+    let hh = Number(timeMatch[1]);
+    const mm = Number(timeMatch[2]);
+    const ampm = timeMatch[3]?.toLowerCase();
+    if (ampm === 'pm' && hh < 12) hh += 12;
+    if (ampm === 'am' && hh === 12) hh = 0;
+    if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+      time = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+      line = line.slice(timeMatch[0].length).trim();
+    }
+  } else {
+    for (const slot of RECAP_SLOT_PATTERNS) {
+      const m = slot.re.exec(line);
+      if (m) {
+        time = slot.time;
+        line = line.slice(m[0].length).trim();
+        break;
+      }
+    }
+  }
+
+  line = line
+    .replace(/^(?:[:\-–]\s*)+/, '')
+    .replace(/^(?:i\s+(?:ate|eat|had|type|typed|photo|took)\s+|at\s+|from\s+)/i, '')
+    .trim();
+
+  if ((line.startsWith('"') && line.endsWith('"')) || (line.startsWith("'") && line.endsWith("'"))) {
+    line = line.slice(1, -1).trim();
+  }
+
+  return line ? { time, cleanFoodQuery: line } : null;
 }
 
 export function partitionMealsBy30Days(

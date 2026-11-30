@@ -1,4 +1,5 @@
 import {
+  currentTimeStr,
   extractLeadingQuantity,
   round1,
   searchLocalFoods,
@@ -21,6 +22,32 @@ export interface AiParsedMeal {
   mealName: string;
   source: 'groq' | 'siliconflow';
   items: MealSubItem[];
+}
+
+/**
+ * Best-effort zero-dependency EXIF DateTimeOriginal reader (returns HH:mm),
+ * falling back to File.lastModified or current local time.
+ */
+export async function extractPhotoTime(file: File | Blob): Promise<string> {
+  try {
+    const buf = await file.slice(0, 65536).arrayBuffer();
+    const ascii = new TextDecoder('latin1').decode(buf);
+    const match = /\b20\d{2}:\d{2}:\d{2} (\d{2}):(\d{2}):\d{2}\b/.exec(ascii);
+    if (match) {
+      const hh = Number(match[1]);
+      const mm = Number(match[2]);
+      if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+        return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+      }
+    }
+  } catch {
+    // Ignore EXIF read failures and fall back to lastModified
+  }
+  const f = file as Partial<File>;
+  if (typeof f.lastModified === 'number' && f.lastModified > 0) {
+    return currentTimeStr(new Date(f.lastModified));
+  }
+  return currentTimeStr();
 }
 
 export async function compressPhotoInRam(

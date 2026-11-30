@@ -1,8 +1,10 @@
 import './styles.css';
 import {
+  MEAL_SLOTS,
   computeTargets,
   currentTimeStr,
   evaluateBudgetWarnings,
+  parseRecapLine,
   round1,
   searchLocalFoods,
   serializeMealsCsv,
@@ -12,6 +14,7 @@ import {
 import {
   analyzeWithAiWaterfall,
   compressPhotoInRam,
+  extractPhotoTime,
   resolveTypedMeal,
   tryCompressImageUrlInRam,
 } from './lookup.ts';
@@ -62,6 +65,28 @@ interface DraftMealState {
   note?: string;
 }
 
+interface RecapPhotoDraft {
+  id: string;
+  file: File;
+  name: string;
+  time: string;
+  hint: string;
+}
+
+interface RecapMealRow {
+  id: string;
+  time: string;
+  name: string;
+  rawQuery: string;
+  source: string;
+  multiplier: number;
+  items: MealSubItem[];
+  kcal: number;
+  proteinG: number;
+  fatG: number;
+  carbsG: number;
+}
+
 interface AppState {
   tab: Tab;
   profile: UserProfile;
@@ -70,10 +95,17 @@ interface AppState {
   cache: FoodCandidate[];
   tempoTuples: CompactFoodTuple[];
   omniText: string;
-  modal: 'none' | 'photo' | 'confirm';
+  modal: 'none' | 'photo' | 'confirm' | 'recap';
   photoBusy: boolean;
   photoStatus: string;
   draft: DraftMealState | null;
+  recapDate: string;
+  recapPhotos: RecapPhotoDraft[];
+  recapText: string;
+  recapStage: 'input' | 'review';
+  recapBusy: boolean;
+  recapStatus: string;
+  recapItems: RecapMealRow[];
   archiveMonths: string[];
   selectedArchiveMonth: string;
   archiveMeals: MealEntry[];
@@ -94,6 +126,13 @@ const state: AppState = {
   photoBusy: false,
   photoStatus: '',
   draft: null,
+  recapDate: todayDateStr(),
+  recapPhotos: [],
+  recapText: '',
+  recapStage: 'input',
+  recapBusy: false,
+  recapStatus: '',
+  recapItems: [],
   archiveMonths: [],
   selectedArchiveMonth: '',
   archiveMeals: [],
@@ -113,10 +152,9 @@ function esc(value: unknown): string {
     .replace(/'/g, '&#39;');
 }
 
-function getTodayTotals(excludeMealId?: string | null) {
-  const today = todayDateStr();
+function getTodayTotals(excludeMealId?: string | null, targetDate = todayDateStr()) {
   return sumMealTotals(
-    state.meals.filter((m) => m.date === today && m.id !== excludeMealId)
+    state.meals.filter((m) => m.date === targetDate && m.id !== excludeMealId)
   );
 }
 
@@ -422,7 +460,10 @@ function renderOnboarding(): string {
 
 function renderTodayTab(): string {
   const today = todayDateStr();
-  const todayMeals = state.meals.filter((m) => m.date === today);
+  const todayMeals = state.meals
+    .filter((m) => m.date === today)
+    .slice()
+    .sort((a, b) => a.time.localeCompare(b.time));
   const totals = sumMealTotals(todayMeals);
   const rem = state.profile.targetKcal - totals.kcal;
   const pct = state.profile.targetKcal > 0 ? Math.min(1, totals.kcal / state.profile.targetKcal) : 0;
@@ -471,11 +512,14 @@ function renderTodayTab(): string {
   </div>
 
   <div class="card">
-    <div class="card-title">Log Meal (Photo or Type)</div>
-    <div class="omni-row">
+    <div class="card-title">Log Meal (Photo, Type, or Night Recap)</div>
+    <div class="omni-row" style="margin-bottom:8px">
       <input id="omni-input" type="text" value="${esc(state.omniText)}" placeholder="e.g. matsuya size xl, mcd big mac combo L fries L coke" />
       <button id="btn-analyze" type="button" class="primary">Analyze</button>
-      <button id="btn-open-photo" type="button" class="secondary" title="Scan photo">📷</button>
+    </div>
+    <div class="omni-row">
+      <button id="btn-open-photo" type="button" class="secondary" style="flex:1">📷 Photo Scan</button>
+      <button id="btn-open-recap" type="button" class="secondary" style="flex:1">🌙 Night Recap</button>
     </div>
     <div id="omni-suggestions">${renderSuggestionsHtml(state.omniText)}</div>
   </div>
@@ -778,7 +822,7 @@ function renderPhotoModal(): string {
 function renderConfirmModal(): string {
   const d = state.draft;
   if (!d) return '';
-  const baseTotals = getTodayTotals(d.editingId);
+  const baseTotals = getTodayTotals(d.editingId, d.date);
   const warn = evaluateBudgetWarnings(
     baseTotals,
     { kcal: d.kcal, proteinG: d.proteinG, fatG: d.fatG, carbsG: d.carbsG },
@@ -794,6 +838,19 @@ function renderConfirmModal(): string {
 
       ${d.note ? `<div class="banner warn">${esc(d.note)}</div>` : ''}
       ${warn.level !== 'ok' ? `<div class="banner ${warn.level}">${esc(warn.messages.join(' · '))}</div>` : ''}
+
+      <div class="field" style="margin-bottom:10px">
+        <label>When (Date, Time &amp; Quick Slot)</label>
+        <div class="grid-2" style="margin-bottom:6px">
+          <input id="draft-date" type="date" value="${esc(d.date)}" />
+          <input id="draft-time" type="time" value="${esc(d.time)}" />
+        </div>
+        <div class="chips">
+          ${MEAL_SLOTS.map(
+            (s) => `<button type="button" class="chip ${d.time === s.time ? 'active' : ''}" data-slot-time="${s.time}">${esc(s.label)} ${s.time}</button>`
+          ).join('')}
+        </div>
+      </div>
 
       <div class="field" style="margin-bottom:10px">
         <label>Meal Phrase (edit &amp; tap Re-calculate, e.g. "ramen plus seaweed")</label>
@@ -868,6 +925,132 @@ function renderConfirmModal(): string {
   </div>`;
 }
 
+function renderRecapModal(): string {
+  if (state.recapStage === 'review') {
+    const existing = getTodayTotals(null, state.recapDate);
+    const batch = sumMealTotals(state.recapItems);
+    const fullDay = {
+      kcal: existing.kcal + batch.kcal,
+      proteinG: round1(existing.proteinG + batch.proteinG),
+      fatG: round1(existing.fatG + batch.fatG),
+      carbsG: round1(existing.carbsG + batch.carbsG),
+    };
+    const warn = evaluateBudgetWarnings(existing, batch, state.profile);
+
+    return `<div class="modal-backdrop" id="modal-backdrop">
+      <div class="modal-sheet">
+        <div class="row-between" style="margin-bottom:10px">
+          <strong>Night Recap Review (${esc(state.recapDate)})</strong>
+          <button type="button" id="btn-close-modal" class="secondary small">Cancel</button>
+        </div>
+
+        <div class="banner ${warn.level === 'ok' ? 'warn' : warn.level}" style="${warn.level === 'ok' ? 'background:var(--accent-soft);border-color:rgba(34,197,94,0.4);color:var(--text)' : ''}">
+          <span class="num">Full Day: <strong>${fullDay.kcal}</strong> / ${state.profile.targetKcal} kcal · P ${fullDay.proteinG}g · F ${fullDay.fatG}g · C ${fullDay.carbsG}g${warn.messages.length ? ` (${esc(warn.messages.join(' · '))})` : ''}</span>
+        </div>
+        ${state.recapStatus ? `<div class="banner warn">${esc(state.recapStatus)}</div>` : ''}
+
+        ${
+          state.recapItems.length === 0
+            ? `<p class="muted">No items left. Go back to add meals.</p>`
+            : state.recapItems
+                .map((row, idx) => {
+                  const singleWithCands = row.items.length === 1 && row.items[0].candidates.length > 1;
+                  return `<div class="sub-item-card">
+                    <div class="row-between" style="margin-bottom:6px">
+                      <input type="time" data-ritem-time="${idx}" value="${esc(row.time)}" style="width:120px;min-height:38px;padding:6px 8px;font-size:13px" />
+                      <span class="muted">${esc(row.source)}</span>
+                      <button type="button" class="danger small" data-ritem-del="${idx}" title="Remove">×</button>
+                    </div>
+                    ${
+                      singleWithCands
+                        ? `<select data-ritem-cand="${idx}" style="margin-bottom:6px;min-height:38px;padding:6px 8px;font-size:13px">
+                            ${row.items[0].candidates
+                              .map(
+                                (c) => `<option value="${esc(c.id)}" ${c.id === row.items[0].selected.id ? 'selected' : ''}>
+                                  ${esc(c.name)} (${c.kcal} kcal)
+                                </option>`
+                              )
+                              .join('')}
+                          </select>`
+                        : `<input type="text" data-ritem-name="${idx}" value="${esc(row.name)}" style="margin-bottom:6px;min-height:38px;padding:6px 10px;font-size:14px" />`
+                    }
+                    <div class="row-between">
+                      <div class="chips">
+                        ${[0.5, 1, 1.5]
+                          .map(
+                            (m) => `<button type="button" class="chip ${row.multiplier === m ? 'active' : ''}" data-ritem-mult="${idx}" data-val="${m}" style="min-height:30px;padding:2px 8px;font-size:12px">${m}x</button>`
+                          )
+                          .join('')}
+                      </div>
+                      <div style="display:flex;align-items:center;gap:6px">
+                        <input type="number" data-ritem-kcal="${idx}" value="${row.kcal}" style="width:86px;min-height:36px;padding:4px 8px;font-size:14px;text-align:right" />
+                        <span class="muted">kcal</span>
+                      </div>
+                    </div>
+                  </div>`;
+                })
+                .join('')
+        }
+
+        <div class="omni-row" style="margin-top:10px">
+          <button type="button" id="btn-recap-back" class="secondary">Back</button>
+          <button type="button" id="btn-recap-save" class="primary" style="flex:1" ${state.recapItems.length === 0 ? 'disabled' : ''}>
+            Save All (${state.recapItems.length} Meals)
+          </button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  return `<div class="modal-backdrop" id="modal-backdrop">
+    <div class="modal-sheet">
+      <div class="row-between" style="margin-bottom:10px">
+        <strong>🌙 Night Recap (Bulk Log)</strong>
+        <button type="button" id="btn-close-modal" class="secondary small">Close</button>
+      </div>
+      <div class="field" style="margin-bottom:10px">
+        <label>Recap Date</label>
+        <div class="omni-row">
+          <input id="recap-date" type="date" value="${esc(state.recapDate)}" />
+          <button type="button" id="btn-recap-yesterday" class="secondary small">Yesterday</button>
+        </div>
+      </div>
+      <div class="field" style="margin-bottom:10px">
+        <label>1. Add Food Photos (0 bytes saved · auto-reads capture time)</label>
+        <input id="recap-files" type="file" accept="image/*" multiple />
+      </div>
+      ${
+        state.recapPhotos.length > 0
+          ? `<div style="margin-bottom:10px">
+              ${state.recapPhotos
+                .map(
+                  (p, idx) => `<div class="sub-item-card">
+                    <div class="row-between" style="margin-bottom:6px">
+                      <span class="meal-name" style="font-size:13px">${esc(p.name)}</span>
+                      <button type="button" class="danger small" data-rphoto-del="${idx}">×</button>
+                    </div>
+                    <div class="omni-row">
+                      <input type="time" data-rphoto-time="${idx}" value="${esc(p.time)}" style="width:120px;min-height:38px;padding:6px 8px;font-size:13px" />
+                      <input type="text" data-rphoto-hint="${idx}" value="${esc(p.hint)}" placeholder="Optional note (e.g. left soup)" style="min-height:38px;padding:6px 10px;font-size:13px" />
+                    </div>
+                  </div>`
+                )
+                .join('')}
+            </div>`
+          : ''
+      }
+      <div class="field" style="margin-bottom:10px">
+        <label>2. Type Today's Remaining Meals (1 per line)</label>
+        <textarea id="recap-text" rows="5" placeholder="lunch: yoshinoya with onsen egg&#10;apple from 7/11&#10;evening lunch at sakura udon">${esc(state.recapText)}</textarea>
+      </div>
+      ${state.recapStatus ? `<div class="banner warn">${esc(state.recapStatus)}</div>` : ''}
+      <button type="button" id="btn-recap-analyze" class="primary" style="width:100%" ${state.recapBusy ? 'disabled' : ''}>
+        ${state.recapBusy ? 'Analyzing All…' : 'Analyze All'}
+      </button>
+    </div>
+  </div>`;
+}
+
 function render() {
   if (!state.profile.onboarded) {
     appEl.innerHTML = renderOnboarding();
@@ -912,7 +1095,7 @@ function render() {
       )
       .join('')}
   </nav>
-  ${state.modal === 'photo' ? renderPhotoModal() : state.modal === 'confirm' ? renderConfirmModal() : ''}`;
+  ${state.modal === 'photo' ? renderPhotoModal() : state.modal === 'confirm' ? renderConfirmModal() : state.modal === 'recap' ? renderRecapModal() : ''}`;
 
   wireAppEvents();
 }
@@ -988,6 +1171,14 @@ function wireAppEvents() {
   document.getElementById('btn-open-photo')?.addEventListener('click', () => {
     state.photoStatus = '';
     state.modal = 'photo';
+    render();
+  });
+
+  document.getElementById('btn-open-recap')?.addEventListener('click', () => {
+    state.recapDate = todayDateStr();
+    state.recapStage = 'input';
+    state.recapStatus = '';
+    state.modal = 'recap';
     render();
   });
 
@@ -1158,11 +1349,13 @@ function wireAppEvents() {
   document.getElementById('btn-close-modal')?.addEventListener('click', () => {
     state.modal = 'none';
     state.draft = null;
+    state.recapPhotos = [];
     render();
   });
 
   if (state.modal === 'photo') wirePhotoModal();
   if (state.modal === 'confirm') wireConfirmModal();
+  if (state.modal === 'recap') wireRecapModal();
 }
 
 function wirePhotoModal() {
@@ -1173,7 +1366,9 @@ function wirePhotoModal() {
     render();
     let tempImage: string | undefined;
     try {
+      let detectedTime = currentTimeStr();
       if (imageSource.file) {
+        detectedTime = await extractPhotoTime(imageSource.file);
         tempImage = await compressPhotoInRam(imageSource.file);
       } else if (imageSource.url) {
         const res = await tryCompressImageUrlInRam(imageSource.url);
@@ -1189,6 +1384,8 @@ function wirePhotoModal() {
       for (const item of aiRes.items) void learnCacheItem(item.selected);
       openConfirmFromResolved({
         editingId: null,
+        date: todayDateStr(),
+        time: detectedTime,
         queryText: hint ? `${aiRes.mealName} (${hint})` : aiRes.mealName,
         name: aiRes.mealName,
         source: aiRes.source,
@@ -1237,6 +1434,20 @@ function wirePhotoModal() {
 function wireConfirmModal() {
   const d = state.draft;
   if (!d) return;
+
+  document.getElementById('draft-date')?.addEventListener('change', (e) => {
+    d.date = (e.target as HTMLInputElement).value || d.date;
+    render();
+  });
+  document.getElementById('draft-time')?.addEventListener('change', (e) => {
+    d.time = (e.target as HTMLInputElement).value || d.time;
+  });
+  appEl.querySelectorAll<HTMLButtonElement>('[data-slot-time]').forEach((btn) => {
+    btn.onclick = () => {
+      d.time = btn.dataset.slotTime || d.time;
+      render();
+    };
+  });
 
   document.getElementById('btn-recalc')?.addEventListener('click', () => {
     const q = (document.getElementById('draft-query') as HTMLInputElement).value;
@@ -1302,11 +1513,13 @@ function wireConfirmModal() {
     const fatG = Math.max(0, round1(Number((document.getElementById('draft-f') as HTMLInputElement).value) || 0));
     const carbsG = Math.max(0, round1(Number((document.getElementById('draft-c') as HTMLInputElement).value) || 0));
     const queryText = (document.getElementById('draft-query') as HTMLInputElement).value.trim();
+    const date = (document.getElementById('draft-date') as HTMLInputElement | null)?.value || d.date;
+    const time = (document.getElementById('draft-time') as HTMLInputElement | null)?.value || d.time;
 
     const meal: MealEntry = {
       id: d.editingId ?? `meal-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      date: d.date,
-      time: d.time,
+      date,
+      time,
       name,
       rawQuery: queryText || name,
       source: d.source,
@@ -1326,6 +1539,301 @@ function wireConfirmModal() {
     state.omniText = '';
     state.modal = 'none';
     state.draft = null;
+    render();
+    void runBackgroundSync();
+  });
+}
+
+function wireRecapModal() {
+  if (state.recapStage === 'input') {
+    document.getElementById('recap-date')?.addEventListener('change', (e) => {
+      state.recapDate = (e.target as HTMLInputElement).value || todayDateStr();
+    });
+
+    document.getElementById('btn-recap-yesterday')?.addEventListener('click', () => {
+      const y = new Date();
+      y.setDate(y.getDate() - 1);
+      state.recapDate = todayDateStr(y);
+      render();
+    });
+
+    document.getElementById('recap-text')?.addEventListener('input', (e) => {
+      state.recapText = (e.target as HTMLTextAreaElement).value;
+    });
+
+    document.getElementById('recap-files')?.addEventListener('change', async (e) => {
+      const files = Array.from((e.target as HTMLInputElement).files ?? []);
+      for (const file of files) {
+        const time = await extractPhotoTime(file);
+        state.recapPhotos.push({
+          id: `rp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          file,
+          name: file.name || 'Photo',
+          time,
+          hint: '',
+        });
+      }
+      render();
+    });
+
+    appEl.querySelectorAll<HTMLInputElement>('[data-rphoto-time]').forEach((el) => {
+      el.onchange = () => {
+        const idx = Number(el.dataset.rphotoTime);
+        if (state.recapPhotos[idx]) state.recapPhotos[idx].time = el.value || state.recapPhotos[idx].time;
+      };
+    });
+
+    appEl.querySelectorAll<HTMLInputElement>('[data-rphoto-hint]').forEach((el) => {
+      el.oninput = () => {
+        const idx = Number(el.dataset.rphotoHint);
+        if (state.recapPhotos[idx]) state.recapPhotos[idx].hint = el.value;
+      };
+    });
+
+    appEl.querySelectorAll<HTMLButtonElement>('[data-rphoto-del]').forEach((btn) => {
+      btn.onclick = () => {
+        state.recapPhotos.splice(Number(btn.dataset.rphotoDel), 1);
+        render();
+      };
+    });
+
+    document.getElementById('btn-recap-analyze')?.addEventListener('click', async () => {
+      const textEl = document.getElementById('recap-text') as HTMLTextAreaElement | null;
+      if (textEl) state.recapText = textEl.value;
+      const lines = state.recapText
+        .split(/\r?\n/)
+        .map((l) => parseRecapLine(l))
+        .filter((x): x is { time: string; cleanFoodQuery: string } => Boolean(x));
+
+      if (state.recapPhotos.length === 0 && lines.length === 0) {
+        state.recapStatus = 'Add at least 1 photo or 1 meal line first.';
+        render();
+        return;
+      }
+
+      state.recapBusy = true;
+      state.recapStatus = '';
+      render();
+
+      const rows: RecapMealRow[] = [];
+      const errors: string[] = [];
+      const photosToScan = state.recapPhotos.slice();
+
+      try {
+        for (const p of photosToScan) {
+          let tempImg: string | undefined;
+          try {
+            tempImg = await compressPhotoInRam(p.file);
+            const aiRes = await analyzeWithAiWaterfall({
+              imageUrlOrData: tempImg,
+              photoHint: p.hint,
+              settings: state.settings,
+            });
+            for (const it of aiRes.items) void learnCacheItem(it.selected);
+            const totals = sumMealTotals(
+              aiRes.items.map((it) => ({
+                kcal: Math.round(it.selected.kcal * it.qty),
+                proteinG: round1(it.selected.proteinG * it.qty),
+                fatG: round1(it.selected.fatG * it.qty),
+                carbsG: round1(it.selected.carbsG * it.qty),
+              }))
+            );
+            rows.push({
+              id: `rm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              time: p.time,
+              name: aiRes.mealName,
+              rawQuery: p.hint ? `${aiRes.mealName} (${p.hint})` : aiRes.mealName,
+              source: aiRes.source,
+              multiplier: 1,
+              items: aiRes.items,
+              ...totals,
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'scan failed';
+            errors.push(`${p.name}: ${msg}`);
+            rows.push({
+              id: `rm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              time: p.time,
+              name: p.hint ? `Photo (${p.hint})` : `Photo Meal (${p.time})`,
+              rawQuery: p.hint || p.name,
+              source: 'manual',
+              multiplier: 1,
+              items: [],
+              kcal: 0,
+              proteinG: 0,
+              fatG: 0,
+              carbsG: 0,
+            });
+          } finally {
+            tempImg = undefined;
+          }
+        }
+        state.recapPhotos = [];
+
+        for (const line of lines) {
+          const res = await resolveTypedMeal(line.cleanFoodQuery, {
+            cache: state.cache,
+            tempoTuples: state.tempoTuples,
+            settings: state.settings,
+            onCacheLearn: (c) => {
+              void learnCacheItem(c);
+            },
+          });
+          if (res.aiError) errors.push(`${line.cleanFoodQuery}: ${res.aiError}`);
+          const totals = sumMealTotals(
+            res.items.map((it) => ({
+              kcal: Math.round(it.selected.kcal * it.qty),
+              proteinG: round1(it.selected.proteinG * it.qty),
+              fatG: round1(it.selected.fatG * it.qty),
+              carbsG: round1(it.selected.carbsG * it.qty),
+            }))
+          );
+          rows.push({
+            id: `rm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            time: line.time,
+            name: res.mealName,
+            rawQuery: line.cleanFoodQuery,
+            source: res.sourceSummary,
+            multiplier: 1,
+            items: res.items,
+            ...totals,
+          });
+        }
+
+        rows.sort((a, b) => a.time.localeCompare(b.time));
+        state.recapItems = rows;
+        state.recapStatus = errors.length > 0 ? `Review note: ${errors.join(' | ')}` : '';
+        state.recapStage = 'review';
+      } finally {
+        state.recapBusy = false;
+        render();
+      }
+    });
+    return;
+  }
+
+  // Stage: review
+  const recomputeRecapRow = (row: RecapMealRow) => {
+    if (row.items.length === 0) return;
+    const raw = row.items.reduce(
+      (acc, it) => ({
+        kcal: acc.kcal + it.selected.kcal * it.qty,
+        proteinG: acc.proteinG + it.selected.proteinG * it.qty,
+        fatG: acc.fatG + it.selected.fatG * it.qty,
+        carbsG: acc.carbsG + it.selected.carbsG * it.qty,
+      }),
+      { kcal: 0, proteinG: 0, fatG: 0, carbsG: 0 }
+    );
+    row.kcal = Math.max(0, Math.round(raw.kcal * row.multiplier));
+    row.proteinG = Math.max(0, round1(raw.proteinG * row.multiplier));
+    row.fatG = Math.max(0, round1(raw.fatG * row.multiplier));
+    row.carbsG = Math.max(0, round1(raw.carbsG * row.multiplier));
+  };
+
+  appEl.querySelectorAll<HTMLInputElement>('[data-ritem-time]').forEach((el) => {
+    el.onchange = () => {
+      const idx = Number(el.dataset.ritemTime);
+      if (state.recapItems[idx]) state.recapItems[idx].time = el.value || state.recapItems[idx].time;
+    };
+  });
+
+  appEl.querySelectorAll<HTMLInputElement>('[data-ritem-name]').forEach((el) => {
+    el.oninput = () => {
+      const idx = Number(el.dataset.ritemName);
+      if (state.recapItems[idx]) state.recapItems[idx].name = el.value;
+    };
+  });
+
+  appEl.querySelectorAll<HTMLSelectElement>('[data-ritem-cand]').forEach((sel) => {
+    sel.onchange = () => {
+      const idx = Number(sel.dataset.ritemCand);
+      const row = state.recapItems[idx];
+      const next = row?.items[0]?.candidates.find((c) => c.id === sel.value);
+      if (!row || !next) return;
+      row.items[0].selected = next;
+      row.name = next.name;
+      row.source = next.source;
+      recomputeRecapRow(row);
+      render();
+    };
+  });
+
+  appEl.querySelectorAll<HTMLButtonElement>('[data-ritem-mult]').forEach((btn) => {
+    btn.onclick = () => {
+      const idx = Number(btn.dataset.ritemMult);
+      const row = state.recapItems[idx];
+      if (!row) return;
+      const prevMult = row.multiplier || 1;
+      const nextMult = Number(btn.dataset.val) || 1;
+      row.multiplier = nextMult;
+      if (row.items.length > 0) {
+        recomputeRecapRow(row);
+      } else {
+        const factor = nextMult / prevMult;
+        row.kcal = Math.round(row.kcal * factor);
+        row.proteinG = round1(row.proteinG * factor);
+        row.fatG = round1(row.fatG * factor);
+        row.carbsG = round1(row.carbsG * factor);
+      }
+      render();
+    };
+  });
+
+  appEl.querySelectorAll<HTMLInputElement>('[data-ritem-kcal]').forEach((el) => {
+    el.onchange = () => {
+      const idx = Number(el.dataset.ritemKcal);
+      const row = state.recapItems[idx];
+      if (!row) return;
+      const nextKcal = Math.max(0, Math.round(Number(el.value) || 0));
+      if (row.kcal > 0) {
+        const ratio = nextKcal / row.kcal;
+        row.proteinG = round1(row.proteinG * ratio);
+        row.fatG = round1(row.fatG * ratio);
+        row.carbsG = round1(row.carbsG * ratio);
+      }
+      row.kcal = nextKcal;
+      render();
+    };
+  });
+
+  appEl.querySelectorAll<HTMLButtonElement>('[data-ritem-del]').forEach((btn) => {
+    btn.onclick = () => {
+      state.recapItems.splice(Number(btn.dataset.ritemDel), 1);
+      render();
+    };
+  });
+
+  document.getElementById('btn-recap-back')?.addEventListener('click', () => {
+    state.recapStage = 'input';
+    render();
+  });
+
+  document.getElementById('btn-recap-save')?.addEventListener('click', async () => {
+    for (const row of state.recapItems) {
+      const meal: MealEntry = {
+        id: `meal-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        date: state.recapDate,
+        time: row.time,
+        name: row.name.trim() || 'Logged Meal',
+        rawQuery: row.rawQuery,
+        source: row.source,
+        multiplier: row.multiplier,
+        kcal: row.kcal,
+        proteinG: row.proteinG,
+        fatG: row.fatG,
+        carbsG: row.carbsG,
+        items: row.items.length > 0 ? row.items : undefined,
+      };
+      await upsertMeal(meal);
+      state.meals.unshift(meal);
+    }
+    state.recapText = '';
+    state.recapItems = [];
+    state.recapPhotos = [];
+    state.recapStatus = '';
+    state.recapStage = 'input';
+    state.modal = 'none';
+    state.tab = 'today';
     render();
     void runBackgroundSync();
   });

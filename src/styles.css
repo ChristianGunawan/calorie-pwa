@@ -184,6 +184,9 @@ input[type='text'],
 input[type='number'],
 input[type='password'],
 input[type='url'],
+input[type='date'],
+input[type='time'],
+textarea,
 select {
   width: 100%;
   min-height: 44px;
@@ -196,7 +199,13 @@ select {
   font-family: inherit;
 }
 
+textarea {
+  resize: vertical;
+  line-height: 1.45;
+}
+
 input:focus,
+textarea:focus,
 select:focus {
   outline: 2px solid var(--accent);
   outline-offset: 1px;

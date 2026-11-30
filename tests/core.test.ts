@@ -4,13 +4,14 @@ import {
   computeTargets,
   evaluateBudgetWarnings,
   parseMealsCsv,
+  parseRecapLine,
   partitionMealsBy30Days,
   recomputeMealTotals,
   searchLocalFoods,
   serializeMealsCsv,
   splitComboQuery,
 } from '../src/core.ts';
-import { analyzeWithAiWaterfall, resolveTypedMeal } from '../src/lookup.ts';
+import { analyzeWithAiWaterfall, extractPhotoTime, resolveTypedMeal } from '../src/lookup.ts';
 import type { AppSettings, MealEntry } from '../src/types.ts';
 
 const baseSettings: AppSettings = {
@@ -216,3 +217,51 @@ test('AI waterfall calls SiliconFlow ONLY when allowPaidFallback is true after G
   assert.equal(fallbackRes.source, 'siliconflow');
   assert.equal(fallbackRes.items[0].selected.kcal, 610);
 });
+
+test('Night Recap parses meal slots/times and resolves yoshinoya+onsen egg, 7/11 apple, sakura udon', async () => {
+  const p3 = parseRecapLine('3. lunch i type "yoshinoya with onsen egg"');
+  assert.deepEqual(p3, { time: '12:30', cleanFoodQuery: 'yoshinoya with onsen egg' });
+  const r3 = await resolveTypedMeal(p3!.cleanFoodQuery, {
+    cache: [],
+    tempoTuples: [],
+    settings: baseSettings,
+    skipRemote: true,
+  });
+  assert.equal(r3.items.length, 2);
+  assert.ok(r3.items[0].selected.name.includes('Yoshinoya'));
+  assert.ok(r3.items[1].selected.name.includes('Onsen Egg'));
+
+  const p4 = parseRecapLine('4. apple from 7/11');
+  assert.deepEqual(p4, { time: '15:30', cleanFoodQuery: 'apple from 7/11' });
+  const r4 = await resolveTypedMeal(p4!.cleanFoodQuery, {
+    cache: [],
+    tempoTuples: [],
+    settings: baseSettings,
+    skipRemote: true,
+  });
+  assert.ok(r4.items[0].selected.name.includes('Apple'));
+
+  const p5 = parseRecapLine('5. evening lunch at sakura udon');
+  assert.deepEqual(p5, { time: '19:00', cleanFoodQuery: 'sakura udon' });
+  const r5 = await resolveTypedMeal(p5!.cleanFoodQuery, {
+    cache: [],
+    tempoTuples: [],
+    settings: baseSettings,
+    skipRemote: true,
+  });
+  assert.ok(r5.items[0].selected.name.includes('Udon'));
+  assert.ok(r5.items[0].candidates.some((c) => c.name.includes('Tempura Udon')));
+
+  assert.deepEqual(parseRecapLine('snack morning: banana'), {
+    time: '10:30',
+    cleanFoodQuery: 'banana',
+  });
+  assert.deepEqual(parseRecapLine('8.15pm chicken breast'), {
+    time: '20:15',
+    cleanFoodQuery: 'chicken breast',
+  });
+
+  const exifBlob = new Blob(['Exif\0\0MM\0*2026:11:30 08:17:42\0']);
+  assert.equal(await extractPhotoTime(exifBlob), '08:17');
+});
+
