@@ -152,7 +152,8 @@ async function callUpstreamChat(params: {
   messages: unknown[];
   fetchImpl: typeof fetch;
 }): Promise<{ ok: true; content: string } | { ok: false; status: number }> {
-  const res = await params.fetchImpl(params.url, {
+  const { fetchImpl } = params; // unbound call: avoids Workers "Illegal invocation"
+  const res = await fetchImpl(params.url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
