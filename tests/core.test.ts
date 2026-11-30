@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computeTargetBreakdown,
   computeTargets,
   evaluateBudgetWarnings,
   parseMealsCsv,
@@ -264,4 +265,30 @@ test('Night Recap parses meal slots/times and resolves yoshinoya+onsen egg, 7/11
   const exifBlob = new Blob(['Exif\0\0MM\0*2026:11:30 08:17:42\0']);
   assert.equal(await extractPhotoTime(exifBlob), '08:17');
 });
+
+test('computeTargetBreakdown updates bmr, tdee, kcal and macros when age, sex, height, weight, or activity change', () => {
+  const base = {
+    age: 27,
+    sex: 'male' as const,
+    heightCm: 173,
+    weightKg: 74,
+    activity: 1.55,
+    goal: 'cut' as const,
+  };
+  const r0 = computeTargetBreakdown(base);
+  const rAge = computeTargetBreakdown({ ...base, age: 40 });
+  const rSex = computeTargetBreakdown({ ...base, sex: 'female' });
+  const rHeight = computeTargetBreakdown({ ...base, heightCm: 185 });
+  const rWeight = computeTargetBreakdown({ ...base, weightKg: 85 });
+  const rAct = computeTargetBreakdown({ ...base, activity: 1.2 });
+
+  assert.notEqual(rAge.targetKcal, r0.targetKcal);
+  assert.notEqual(rSex.targetKcal, r0.targetKcal);
+  assert.notEqual(rHeight.targetKcal, r0.targetKcal);
+  assert.notEqual(rWeight.targetKcal, r0.targetKcal);
+  assert.notEqual(rWeight.targetProteinG, r0.targetProteinG);
+  assert.notEqual(rAct.targetKcal, r0.targetKcal);
+  assert.equal(r0.floorApplied, false);
+});
+
 

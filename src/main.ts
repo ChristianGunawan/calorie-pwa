@@ -1,7 +1,7 @@
 import './styles.css';
 import {
   MEAL_SLOTS,
-  computeTargets,
+  computeTargetBreakdown,
   currentTimeStr,
   evaluateBudgetWarnings,
   parseRecapLine,
@@ -409,6 +409,58 @@ function renderMacroBar(label: string, value: number, target: number, color: str
   </div>`;
 }
 
+function formatGoalLabel(goal: GoalMode): string {
+  return goal === 'cut' ? 'Cutting (-500)' : goal === 'maintain' ? 'Maintain (0)' : 'Bulk (+300)';
+}
+
+function formatBreakdownText(p: Pick<UserProfile, 'age' | 'sex' | 'heightCm' | 'weightKg' | 'activity' | 'goal'>): string {
+  const b = computeTargetBreakdown(p);
+  const floorNote = b.floorApplied ? ' (1,200 kcal floor)' : '';
+  return `Recommended: BMR ${b.bmr} · TDEE ${b.tdee} → ${formatGoalLabel(p.goal)}: ${b.targetKcal} kcal · P ${b.targetProteinG}g · F ${b.targetFatG}g · C ${b.targetCarbsG}g${floorNote}`;
+}
+
+function renderBodyStatsCalculator(prefix: 'ob' | 'set', p: UserProfile): string {
+  return `<div class="chips" style="margin-bottom:12px">
+      ${(['cut', 'maintain', 'bulk'] as GoalMode[])
+        .map(
+          (g) => `<button type="button" class="chip ${p.goal === g ? 'active' : ''}" data-${prefix}-goal="${g}">
+            ${g === 'cut' ? 'Cutting (-500 kcal)' : g === 'maintain' ? 'Maintain (0)' : 'Bulk (+300 kcal)'}
+          </button>`
+        )
+        .join('')}
+    </div>
+    <div class="grid-2" style="margin-bottom:10px">
+      <div class="field"><label>Age</label><input id="${prefix}-age" type="number" inputmode="numeric" value="${p.age}" /></div>
+      <div class="field"><label>Sex</label>
+        <select id="${prefix}-sex">
+          <option value="male" ${p.sex === 'male' ? 'selected' : ''}>Male</option>
+          <option value="female" ${p.sex === 'female' ? 'selected' : ''}>Female</option>
+        </select>
+      </div>
+      <div class="field"><label>Height (cm)</label><input id="${prefix}-height" type="number" inputmode="decimal" value="${p.heightCm}" /></div>
+      <div class="field"><label>Weight (kg)</label><input id="${prefix}-weight" type="number" inputmode="decimal" step="0.5" value="${p.weightKg}" /></div>
+    </div>
+    <div class="field" style="margin-bottom:10px">
+      <label>Activity Level</label>
+      <select id="${prefix}-activity">
+        <option value="1.2" ${p.activity === 1.2 ? 'selected' : ''}>Sedentary (1.2x)</option>
+        <option value="1.375" ${p.activity === 1.375 ? 'selected' : ''}>Light 1–3d/wk (1.375x)</option>
+        <option value="1.55" ${p.activity === 1.55 ? 'selected' : ''}>Moderate 3–5d/wk (1.55x)</option>
+        <option value="1.725" ${p.activity === 1.725 ? 'selected' : ''}>Hard 6–7d/wk (1.725x)</option>
+      </select>
+    </div>
+    <div class="row-between" style="margin-bottom:10px;gap:8px;flex-wrap:wrap">
+      <div id="${prefix}-formula" class="muted num" style="flex:1;min-width:200px">${esc(formatBreakdownText(p))}</div>
+      <button type="button" id="${prefix}-calc-btn" class="secondary small">↻ Calculate</button>
+    </div>
+    <div class="grid-4" style="margin-bottom:12px">
+      <div class="field"><label>kcal</label><input id="${prefix}-kcal" type="number" inputmode="numeric" value="${p.targetKcal}" /></div>
+      <div class="field"><label>Protein (g)</label><input id="${prefix}-p" type="number" inputmode="numeric" value="${p.targetProteinG}" /></div>
+      <div class="field"><label>Fat (g)</label><input id="${prefix}-f" type="number" inputmode="numeric" value="${p.targetFatG}" /></div>
+      <div class="field"><label>Carbs (g)</label><input id="${prefix}-c" type="number" inputmode="numeric" value="${p.targetCarbsG}" /></div>
+    </div>`;
+}
+
 function renderOnboarding(): string {
   const p = state.profile;
   return `<div class="app-shell">
@@ -418,41 +470,7 @@ function renderOnboarding(): string {
     </div>
     <div class="card">
       <p class="muted" style="margin-top:0">Set your body stats once so daily targets and over-budget warnings work offline (0 AI).</p>
-      <div class="chips" style="margin-bottom:12px">
-        ${(['cut', 'maintain', 'bulk'] as GoalMode[])
-          .map(
-            (g) => `<button type="button" class="chip ${p.goal === g ? 'active' : ''}" data-ob-goal="${g}">
-              ${g === 'cut' ? 'Cutting (-500 kcal)' : g === 'maintain' ? 'Maintain (0)' : 'Bulk (+300 kcal)'}
-            </button>`
-          )
-          .join('')}
-      </div>
-      <div class="grid-2" style="margin-bottom:10px">
-        <div class="field"><label>Age</label><input id="ob-age" type="number" value="${p.age}" /></div>
-        <div class="field"><label>Sex</label>
-          <select id="ob-sex">
-            <option value="male" ${p.sex === 'male' ? 'selected' : ''}>Male</option>
-            <option value="female" ${p.sex === 'female' ? 'selected' : ''}>Female</option>
-          </select>
-        </div>
-        <div class="field"><label>Height (cm)</label><input id="ob-height" type="number" value="${p.heightCm}" /></div>
-        <div class="field"><label>Weight (kg)</label><input id="ob-weight" type="number" step="0.5" value="${p.weightKg}" /></div>
-      </div>
-      <div class="field" style="margin-bottom:12px">
-        <label>Activity Level</label>
-        <select id="ob-activity">
-          <option value="1.2" ${p.activity === 1.2 ? 'selected' : ''}>Sedentary (1.2x)</option>
-          <option value="1.375" ${p.activity === 1.375 ? 'selected' : ''}>Light 1–3d/wk (1.375x)</option>
-          <option value="1.55" ${p.activity === 1.55 ? 'selected' : ''}>Moderate 3–5d/wk (1.55x)</option>
-          <option value="1.725" ${p.activity === 1.725 ? 'selected' : ''}>Hard 6–7d/wk (1.725x)</option>
-        </select>
-      </div>
-      <div class="grid-4" style="margin-bottom:14px">
-        <div class="field"><label>kcal</label><input id="ob-kcal" type="number" value="${p.targetKcal}" /></div>
-        <div class="field"><label>Protein</label><input id="ob-p" type="number" value="${p.targetProteinG}" /></div>
-        <div class="field"><label>Fat</label><input id="ob-f" type="number" value="${p.targetFatG}" /></div>
-        <div class="field"><label>Carbs</label><input id="ob-c" type="number" value="${p.targetCarbsG}" /></div>
-      </div>
+      ${renderBodyStatsCalculator('ob', p)}
       <button type="button" id="ob-start" class="primary" style="width:100%">Start Tracking</button>
     </div>
   </div>`;
@@ -728,23 +746,9 @@ function renderSettingsTab(): string {
   const p = state.profile;
   const s = state.settings;
   return `<div class="card">
-    <div class="card-title">Goal &amp; Daily Targets (0 AI)</div>
-    <div class="chips" style="margin-bottom:10px">
-      ${(['cut', 'maintain', 'bulk'] as GoalMode[])
-        .map(
-          (g) => `<button type="button" class="chip ${p.goal === g ? 'active' : ''}" data-set-goal="${g}">
-            ${g === 'cut' ? 'Cut (-500)' : g === 'maintain' ? 'Maintain' : 'Bulk (+300)'}
-          </button>`
-        )
-        .join('')}
-    </div>
-    <div class="grid-4" style="margin-bottom:10px">
-      <div class="field"><label>kcal</label><input id="set-kcal" type="number" value="${p.targetKcal}" /></div>
-      <div class="field"><label>Protein</label><input id="set-p" type="number" value="${p.targetProteinG}" /></div>
-      <div class="field"><label>Fat</label><input id="set-f" type="number" value="${p.targetFatG}" /></div>
-      <div class="field"><label>Carbs</label><input id="set-c" type="number" value="${p.targetCarbsG}" /></div>
-    </div>
-    <button type="button" id="btn-save-targets" class="primary small">Save Targets</button>
+    <div class="card-title">Goal, Body Stats &amp; Daily Targets (0 AI)</div>
+    ${renderBodyStatsCalculator('set', p)}
+    <button type="button" id="btn-save-targets" class="primary small">Save Custom Targets</button>
   </div>
 
   <div class="card">
@@ -1100,34 +1104,86 @@ function render() {
   wireAppEvents();
 }
 
-function wireOnboarding() {
-  const recalcOb = () => {
-    const age = Number((document.getElementById('ob-age') as HTMLInputElement).value) || 27;
-    const sex = (document.getElementById('ob-sex') as HTMLSelectElement).value as 'male' | 'female';
-    const heightCm = Number((document.getElementById('ob-height') as HTMLInputElement).value) || 170;
-    const weightKg = Number((document.getElementById('ob-weight') as HTMLInputElement).value) || 70;
-    const activity = Number((document.getElementById('ob-activity') as HTMLSelectElement).value) || 1.55;
-    const targets = computeTargets({
-      age,
+function wireBodyStatsCalculator(prefix: 'ob' | 'set', autoSave: boolean) {
+  const updateLive = (force = false) => {
+    const age = Number((document.getElementById(`${prefix}-age`) as HTMLInputElement | null)?.value);
+    const sex = ((document.getElementById(`${prefix}-sex`) as HTMLSelectElement | null)?.value ?? 'male') as 'male' | 'female';
+    const heightCm = Number((document.getElementById(`${prefix}-height`) as HTMLInputElement | null)?.value);
+    const weightKg = Number((document.getElementById(`${prefix}-weight`) as HTMLInputElement | null)?.value);
+    const activity = Number((document.getElementById(`${prefix}-activity`) as HTMLSelectElement | null)?.value) || 1.55;
+
+    if (!force && (!(age > 0) || !(heightCm > 0) || !(weightKg > 0))) return;
+    const safeAge = age > 0 ? age : state.profile.age;
+    const safeHeight = heightCm > 0 ? heightCm : state.profile.heightCm;
+    const safeWeight = weightKg > 0 ? weightKg : state.profile.weightKg;
+
+    const breakdown = computeTargetBreakdown({
+      age: safeAge,
       sex,
-      heightCm,
-      weightKg,
+      heightCm: safeHeight,
+      weightKg: safeWeight,
       activity,
       goal: state.profile.goal,
     });
-    state.profile = { ...state.profile, age, sex, heightCm, weightKg, activity, ...targets };
-    render();
+    state.profile = {
+      ...state.profile,
+      age: safeAge,
+      sex,
+      heightCm: safeHeight,
+      weightKg: safeWeight,
+      activity,
+      targetKcal: breakdown.targetKcal,
+      targetProteinG: breakdown.targetProteinG,
+      targetFatG: breakdown.targetFatG,
+      targetCarbsG: breakdown.targetCarbsG,
+      manualOverride: false,
+    };
+
+    const kcalEl = document.getElementById(`${prefix}-kcal`) as HTMLInputElement | null;
+    const pEl = document.getElementById(`${prefix}-p`) as HTMLInputElement | null;
+    const fEl = document.getElementById(`${prefix}-f`) as HTMLInputElement | null;
+    const cEl = document.getElementById(`${prefix}-c`) as HTMLInputElement | null;
+    const formulaEl = document.getElementById(`${prefix}-formula`);
+
+    if (kcalEl) kcalEl.value = String(breakdown.targetKcal);
+    if (pEl) pEl.value = String(breakdown.targetProteinG);
+    if (fEl) fEl.value = String(breakdown.targetFatG);
+    if (cEl) cEl.value = String(breakdown.targetCarbsG);
+    if (formulaEl) formulaEl.textContent = formatBreakdownText(state.profile);
+
+    if (autoSave) {
+      saveProfile(state.profile);
+      const badge = document.querySelector('.header .badge');
+      if (badge) {
+        badge.className = `badge ${state.profile.goal === 'cut' ? 'cut' : ''}`;
+        badge.textContent = `${state.profile.goal === 'cut' ? 'Cutting' : state.profile.goal === 'maintain' ? 'Maintain' : 'Bulk'} · ${state.profile.targetKcal} kcal`;
+      }
+    }
   };
 
-  appEl.querySelectorAll<HTMLButtonElement>('[data-ob-goal]').forEach((btn) => {
+  appEl.querySelectorAll<HTMLButtonElement>(`[data-${prefix}-goal]`).forEach((btn) => {
     btn.onclick = () => {
-      state.profile.goal = btn.dataset.obGoal as GoalMode;
-      recalcOb();
+      const attr = prefix === 'ob' ? btn.dataset.obGoal : btn.dataset.setGoal;
+      state.profile.goal = (attr as GoalMode) || state.profile.goal;
+      appEl.querySelectorAll<HTMLButtonElement>(`[data-${prefix}-goal]`).forEach((b) => {
+        const bAttr = prefix === 'ob' ? b.dataset.obGoal : b.dataset.setGoal;
+        b.classList.toggle('active', bAttr === state.profile.goal);
+      });
+      updateLive(true);
     };
   });
-  ['ob-age', 'ob-sex', 'ob-height', 'ob-weight', 'ob-activity'].forEach((id) => {
-    document.getElementById(id)?.addEventListener('change', recalcOb);
+
+  ['age', 'sex', 'height', 'weight', 'activity'].forEach((field) => {
+    const el = document.getElementById(`${prefix}-${field}`);
+    el?.addEventListener('input', () => updateLive(false));
+    el?.addEventListener('change', () => updateLive(true));
   });
+
+  document.getElementById(`${prefix}-calc-btn`)?.addEventListener('click', () => updateLive(true));
+}
+
+function wireOnboarding() {
+  wireBodyStatsCalculator('ob', false);
 
   document.getElementById('ob-start')?.addEventListener('click', () => {
     state.profile.targetKcal = Number((document.getElementById('ob-kcal') as HTMLInputElement).value) || state.profile.targetKcal;
@@ -1256,23 +1312,23 @@ function wireAppEvents() {
   });
 
   // Settings tab
-  appEl.querySelectorAll<HTMLButtonElement>('[data-set-goal]').forEach((btn) => {
-    btn.onclick = () => {
-      const goal = btn.dataset.setGoal as GoalMode;
-      const targets = computeTargets({ ...state.profile, goal });
-      state.profile = { ...state.profile, goal, ...targets };
-      saveProfile(state.profile);
-      render();
-    };
-  });
+  if (state.tab === 'settings') {
+    wireBodyStatsCalculator('set', true);
+  }
 
   document.getElementById('btn-save-targets')?.addEventListener('click', () => {
+    state.profile.age = Number((document.getElementById('set-age') as HTMLInputElement).value) || state.profile.age;
+    state.profile.sex = ((document.getElementById('set-sex') as HTMLSelectElement).value as 'male' | 'female') || state.profile.sex;
+    state.profile.heightCm = Number((document.getElementById('set-height') as HTMLInputElement).value) || state.profile.heightCm;
+    state.profile.weightKg = Number((document.getElementById('set-weight') as HTMLInputElement).value) || state.profile.weightKg;
+    state.profile.activity = Number((document.getElementById('set-activity') as HTMLSelectElement).value) || state.profile.activity;
     state.profile.targetKcal = Number((document.getElementById('set-kcal') as HTMLInputElement).value) || state.profile.targetKcal;
     state.profile.targetProteinG = Number((document.getElementById('set-p') as HTMLInputElement).value) || state.profile.targetProteinG;
     state.profile.targetFatG = Number((document.getElementById('set-f') as HTMLInputElement).value) || state.profile.targetFatG;
     state.profile.targetCarbsG = Number((document.getElementById('set-c') as HTMLInputElement).value) || state.profile.targetCarbsG;
     state.profile.manualOverride = true;
     saveProfile(state.profile);
+    state.syncStatus = 'Targets saved on device.';
     render();
   });
 

@@ -40,7 +40,48 @@ export function currentTimeStr(now = new Date()): string {
   return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
 }
 
-/** Mifflin-St Jeor TDEE + cutting/bulk offset with a 1,200 kcal floor. */
+export interface TargetBreakdown {
+  bmr: number;
+  tdee: number;
+  rawGoalKcal: number;
+  floorApplied: boolean;
+  targetKcal: number;
+  targetProteinG: number;
+  targetFatG: number;
+  targetCarbsG: number;
+}
+
+/** Mifflin-St Jeor BMR/TDEE + cutting/bulk offset with a 1,200 kcal floor. */
+export function computeTargetBreakdown(input: {
+  age: number;
+  sex: 'male' | 'female';
+  heightCm: number;
+  weightKg: number;
+  activity: number;
+  goal: GoalMode;
+}): TargetBreakdown {
+  const s = input.sex === 'male' ? 5 : -161;
+  const bmrRaw = 10 * input.weightKg + 6.25 * input.heightCm - 5 * input.age + s;
+  const tdeeRaw = bmrRaw * input.activity;
+  const rawGoalKcal = Math.round(tdeeRaw + GOAL_OFFSETS[input.goal]);
+  const floorApplied = rawGoalKcal < 1200;
+  const targetKcal = Math.max(1200, rawGoalKcal);
+  const targetProteinG = Math.round(1.8 * input.weightKg);
+  const targetFatG = Math.round((targetKcal * 0.25) / 9);
+  const remainingKcal = Math.max(0, targetKcal - targetProteinG * 4 - targetFatG * 9);
+  const targetCarbsG = Math.round(remainingKcal / 4);
+  return {
+    bmr: Math.round(bmrRaw),
+    tdee: Math.round(tdeeRaw),
+    rawGoalKcal,
+    floorApplied,
+    targetKcal,
+    targetProteinG,
+    targetFatG,
+    targetCarbsG,
+  };
+}
+
 export function computeTargets(input: {
   age: number;
   sex: 'male' | 'female';
@@ -49,14 +90,7 @@ export function computeTargets(input: {
   activity: number;
   goal: GoalMode;
 }): Pick<UserProfile, 'targetKcal' | 'targetProteinG' | 'targetFatG' | 'targetCarbsG'> {
-  const s = input.sex === 'male' ? 5 : -161;
-  const bmr = 10 * input.weightKg + 6.25 * input.heightCm - 5 * input.age + s;
-  const tdee = bmr * input.activity;
-  const targetKcal = Math.max(1200, Math.round(tdee + GOAL_OFFSETS[input.goal]));
-  const targetProteinG = Math.round(1.8 * input.weightKg);
-  const targetFatG = Math.round((targetKcal * 0.25) / 9);
-  const remainingKcal = Math.max(0, targetKcal - targetProteinG * 4 - targetFatG * 9);
-  const targetCarbsG = Math.round(remainingKcal / 4);
+  const { targetKcal, targetProteinG, targetFatG, targetCarbsG } = computeTargetBreakdown(input);
   return { targetKcal, targetProteinG, targetFatG, targetCarbsG };
 }
 
