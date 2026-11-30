@@ -208,6 +208,16 @@ async function readEnvSecret(env: WorkerEnv, key: string): Promise<string> {
   return '';
 }
 
+function shape(k: string) {
+  return {
+    len: k.length,
+    head: k.slice(0, 4),
+    hasSpace: /\s/.test(k),
+    nonAscii: /[^\x20-\x7e]/.test(k),
+    lines: k.split(/\r?\n/).length,
+  };
+}
+
 export async function handleApiRequest(
   req: Request,
   env: WorkerEnv,
@@ -236,8 +246,8 @@ export async function handleApiRequest(
       // Only after unlock: key shape (no secret leak) to debug bad pastes.
       keyShape: authenticated
         ? {
-            groq: { len: groqKey.length, okPrefix: groqKey.startsWith('gsk_') },
-            siliconflow: { len: sfKey.length, okPrefix: sfKey.startsWith('sk-') },
+            groq: shape(groqKey),
+            siliconflow: shape(sfKey),
           }
         : undefined,
     });
