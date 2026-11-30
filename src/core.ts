@@ -281,7 +281,8 @@ export function searchLocalFoods(
   const { cleanQuery } = extractLeadingQuantity(rawQuery);
   const qNorm = normalizeText(cleanQuery);
   if (!qNorm) return [];
-  const qTokens = qNorm.split(' ').filter(Boolean);
+  const qTokens = qNorm.split(' ').filter((t) => Boolean(t) && !/^\d+(?:\.\d+)?$/.test(t));
+  if (qTokens.length === 0) return [];
 
   const scored: Array<{ score: number; candidate: FoodCandidate; group?: string }> = [];
 

@@ -913,6 +913,7 @@ function renderConfirmModal(): string {
         <div class="omni-row">
           <input id="draft-query" type="text" value="${esc(d.name || d.queryText)}" />
           <button type="button" id="btn-recalc" class="secondary" ${d.busy ? 'disabled' : ''}>${d.busy ? '…' : 'Re-calculate'}</button>
+          <button type="button" id="btn-ask-ai" class="secondary" ${d.busy ? 'disabled' : ''}>${d.busy ? '…' : 'Ask AI'}</button>
         </div>
       </div>
 
@@ -1637,6 +1638,35 @@ function wireConfirmModal() {
     const q = draftQueryEl?.value ?? d.queryText;
     d.queryText = q;
     void handleAnalyzeTyped(q, d.editingId);
+  });
+
+  document.getElementById('btn-ask-ai')?.addEventListener('click', async () => {
+    const q = (draftQueryEl?.value ?? d.queryText).trim();
+    if (!q || d.busy) return;
+    if (!(await ensureUnlocked())) return;
+    d.busy = true;
+    d.note = undefined;
+    render();
+    try {
+      const aiRes = await analyzeWithAiWaterfall({ text: q, settings: state.settings });
+      for (const item of aiRes.items) void learnCacheItem(item.selected);
+      d.busy = false;
+      openConfirmFromResolved({
+        editingId: d.editingId,
+        date: d.date,
+        time: d.time,
+        queryText: q,
+        name: aiRes.mealName,
+        source: aiRes.source,
+        items: aiRes.items,
+      });
+    } catch (err) {
+      d.note = `AI failed (${err instanceof Error ? err.message : 'error'}). Edit numbers manually.`;
+      d.busy = false;
+      render();
+    } finally {
+      if (state.draft) state.draft.busy = false;
+    }
   });
 
   appEl.querySelectorAll<HTMLSelectElement>('[data-sub-select]').forEach((sel) => {

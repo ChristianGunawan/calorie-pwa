@@ -690,3 +690,7 @@ test('Photo Scan & AI security: 401 unlock retry + photoHint, http:// block, las
   }
 });
 
+test('Tier 1 ignores standalone numbers so typo "kkc ffed chckn 1 leg" falls through to AI', () => {
+  assert.equal(searchLocalFoods('kkc ffed chckn 1 leg', [], [], 6, true).length, 0);
+});
+
