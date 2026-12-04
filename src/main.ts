@@ -51,6 +51,15 @@ import type {
   UserProfile,
 } from './types.ts';
 
+const ICONS = {
+  camera: '<svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>',
+  moon: '<svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
+  today: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+  weekly: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10"/><path d="M10 20V4"/><path d="M16 20v-7"/><path d="M22 20v-11"/></svg>',
+  history: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>',
+  settings: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
+};
+
 type Tab = 'today' | 'weekly' | 'history' | 'settings';
 
 interface DraftMealState {
@@ -550,9 +559,9 @@ function renderTodayTab(): string {
   <div class="card">
     <div class="ring-wrap">
       <div class="ring-box">
-        <svg width="116" height="116" viewBox="0 0 116 116">
+        <svg width="116" height="116" viewBox="0 0 116 116" role="img" aria-label="${totals.kcal} of ${state.profile.targetKcal} calories eaten">
           <circle cx="58" cy="58" r="46" fill="none" stroke="var(--surface-2)" stroke-width="11" />
-          <circle cx="58" cy="58" r="46" fill="none" stroke="${ringColor}" stroke-width="11"
+          <circle class="ring-progress" cx="58" cy="58" r="46" fill="none" stroke="${ringColor}" stroke-width="11"
             stroke-linecap="round" stroke-dasharray="${circumference}" stroke-dashoffset="${offset}"
             transform="rotate(-90 58 58)" />
         </svg>
@@ -577,8 +586,8 @@ function renderTodayTab(): string {
       <button id="btn-analyze" type="button" class="primary" ${state.analyzeBusy ? 'disabled' : ''}>${state.analyzeBusy ? '…' : 'Analyze'}</button>
     </div>
     <div class="omni-row">
-      <button id="btn-open-photo" type="button" class="secondary" style="flex:1">📷 Photo Scan</button>
-      <button id="btn-open-recap" type="button" class="secondary" style="flex:1">🌙 Night Recap</button>
+      <button id="btn-open-photo" type="button" class="secondary" style="flex:1">${ICONS.camera}Photo Scan</button>
+      <button id="btn-open-recap" type="button" class="secondary" style="flex:1">${ICONS.moon}Night Recap</button>
     </div>
     <div id="omni-suggestions">${renderSuggestionsHtml(state.omniText)}</div>
   </div>
@@ -655,8 +664,9 @@ function renderWeeklyTab(): string {
       <div class="card-title" style="margin:0">Last 7 Days</div>
       <span class="muted num">Avg ${avgKcal} / ${state.profile.targetKcal} kcal</span>
     </div>
-    <svg viewBox="0 0 320 150" width="100%" style="overflow:visible">
+    <svg viewBox="0 0 320 150" width="100%" style="overflow:visible" role="img" aria-label="Last 7 days calorie intake chart">
       <line x1="0" y1="${targetY}" x2="320" y2="${targetY}" stroke="var(--muted)" stroke-dasharray="4 4" stroke-width="1"/>
+      <text x="318" y="${Math.max(10, targetY - 4)}" text-anchor="end" fill="var(--muted)" font-size="9">${state.profile.targetKcal} goal</text>
       ${days
         .map((d, idx) => {
           const h = Math.max(2, (d.kcal / maxVal) * 100);
@@ -721,7 +731,7 @@ function renderHistoryTab(): string {
             return `<div class="card">
               <div class="row-between" style="margin-bottom:8px">
                 <strong class="num">${esc(d)}</strong>
-                <span class="muted num">${tot.kcal} kcal · P ${tot.proteinG} · F ${tot.fatG} · C ${tot.carbsG}</span>
+                <span class="muted num">${tot.kcal} kcal · P ${tot.proteinG}g · F ${tot.fatG}g · C ${tot.carbsG}g</span>
               </div>
               <div class="meal-list">
                 ${list
@@ -731,7 +741,7 @@ function renderHistoryTab(): string {
                         <span class="meal-name">${esc(m.name)}</span>
                         <span class="muted num">${esc(m.time)} · P ${m.proteinG}g · F ${m.fatG}g · C ${m.carbsG}g</span>
                       </div>
-                      <strong class="num">${m.kcal}</strong>
+                      <strong class="num">${m.kcal} kcal</strong>
                     </button>`
                   )
                   .join('')}
@@ -843,9 +853,11 @@ function renderSettingsTab(): string {
 function renderPhotoModal(): string {
   return `<div class="modal-backdrop" id="modal-backdrop">
     <div class="modal-sheet">
-      <div class="row-between" style="margin-bottom:10px">
-        <strong>Scan Meal Photo (0 Bytes Saved)</strong>
-        <button type="button" id="btn-close-modal" class="secondary small">Close</button>
+      <div class="sheet-grabber" aria-hidden="true"></div>
+      <div class="sheet-header">
+        <button type="button" id="btn-close-modal" class="btn-plain sheet-left">Cancel</button>
+        <strong>${ICONS.camera}Photo Scan</strong>
+        <span class="sheet-right"></span>
       </div>
       ${
         !state.serverStatus.authenticated
@@ -990,9 +1002,11 @@ function renderRecapModal(): string {
 
     return `<div class="modal-backdrop" id="modal-backdrop">
       <div class="modal-sheet">
-        <div class="row-between" style="margin-bottom:10px">
-          <strong>Night Recap Review (${esc(state.recapDate)})</strong>
-          <button type="button" id="btn-close-modal" class="secondary small">Cancel</button>
+        <div class="sheet-grabber" aria-hidden="true"></div>
+        <div class="sheet-header">
+          <button type="button" id="btn-close-modal" class="btn-plain sheet-left">Cancel</button>
+          <strong>${ICONS.moon}Review (${esc(state.recapDate)})</strong>
+          <button type="button" id="btn-recap-save-top" class="btn-plain accent sheet-right" ${state.recapItems.length === 0 ? 'disabled' : ''}>Save</button>
         </div>
 
         <div class="banner ${warn.level === 'ok' ? 'warn' : warn.level}" style="${warn.level === 'ok' ? 'background:var(--accent-soft);border-color:rgba(34,197,94,0.4);color:var(--text)' : ''}">
@@ -1067,9 +1081,11 @@ function renderRecapModal(): string {
 
   return `<div class="modal-backdrop" id="modal-backdrop">
     <div class="modal-sheet">
-      <div class="row-between" style="margin-bottom:10px">
-        <strong>🌙 Night Recap (Bulk Log)</strong>
-        <button type="button" id="btn-close-modal" class="secondary small">Close</button>
+      <div class="sheet-grabber" aria-hidden="true"></div>
+      <div class="sheet-header">
+        <button type="button" id="btn-close-modal" class="btn-plain sheet-left">Cancel</button>
+        <strong>${ICONS.moon}Night Recap</strong>
+        <span class="sheet-right"></span>
       </div>
       <div class="field" style="margin-bottom:10px">
         <label>Recap Date</label>
@@ -1144,17 +1160,17 @@ function render() {
     }
     ${content}
   </div>
-  <nav class="tab-bar">
+  <nav class="tab-bar" aria-label="Primary navigation">
     ${(
       [
-        ['today', 'Today'],
-        ['weekly', 'Weekly'],
-        ['history', 'History'],
-        ['settings', 'Settings'],
-      ] as Array<[Tab, string]>
+        ['today', 'Today', ICONS.today],
+        ['weekly', 'Weekly', ICONS.weekly],
+        ['history', 'History', ICONS.history],
+        ['settings', 'Settings', ICONS.settings],
+      ] as Array<[Tab, string, string]>
     )
       .map(
-        ([t, label]) => `<button type="button" class="tab-btn ${state.tab === t ? 'active' : ''}" data-tab="${t}">${label}</button>`
+        ([t, label, icon]) => `<button type="button" class="tab-btn ${state.tab === t ? 'active' : ''}" data-tab="${t}" ${state.tab === t ? 'aria-current="page"' : ''}>${icon}<span>${label}</span></button>`
       )
       .join('')}
   </nav>
@@ -2042,6 +2058,10 @@ function wireRecapModal() {
   document.getElementById('btn-recap-back')?.addEventListener('click', () => {
     state.recapStage = 'input';
     render();
+  });
+
+  document.getElementById('btn-recap-save-top')?.addEventListener('click', () => {
+    document.getElementById('btn-recap-save')?.click();
   });
 
   document.getElementById('btn-recap-save')?.addEventListener('click', async () => {
