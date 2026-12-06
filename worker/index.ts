@@ -21,6 +21,15 @@ const COOKIE_NAME = 'ct_session';
 const GIST_ID_RE = /^[a-f0-9]{10,64}$/i;
 const IMAGE_URL_RE = /^(?:https:\/\/|data:image\/(?:jpeg|jpg|png|webp);base64,)/i;
 
+const MAX_UNLOCK_FAILS = 5;
+const UNLOCK_WINDOW_MS = 15 * 60 * 1000;
+// ponytail: isolate-local fail counter stops casual brute-force; add a Cloudflare WAF rate-limit rule for distributed attacks.
+const unlockAttempts = new Map<string, { count: number; resetAt: number }>();
+
+export function resetUnlockRateLimit(): void {
+  unlockAttempts.clear();
+}
+
 const enc = new TextEncoder();
 
 function jsonResponse(
@@ -269,6 +278,16 @@ export async function handleApiRequest(
   if (req.method === 'GET' && url.pathname === '/api/status') {
     const token = readCookie(req, COOKIE_NAME);
     const authenticated = await verifySessionToken(token, passcode);
+    if (!authenticated) {
+      return jsonResponse({
+        passcodeConfigured: Boolean(passcode),
+        authenticated: false,
+        groqConfigured: false,
+        siliconflowConfigured: false,
+        gistConfigured: false,
+        gistId: '',
+      });
+    }
     const [groqKey, sfKey, ghToken, serverGistId] = await Promise.all([
       readEnvSecret(env, 'GROQ_API_KEY'),
       readEnvSecret(env, 'SILICONFLOW_API_KEY'),
@@ -277,12 +296,11 @@ export async function handleApiRequest(
     ]);
     return jsonResponse({
       passcodeConfigured: Boolean(passcode),
-      authenticated,
+      authenticated: true,
       groqConfigured: Boolean(groqKey),
       siliconflowConfigured: Boolean(sfKey),
       gistConfigured: Boolean(ghToken),
-      gistId: authenticated && GIST_ID_RE.test(serverGistId) ? serverGistId : '',
-      bindingCount: Object.keys(env).filter((k) => k !== 'ASSETS').length,
+      gistId: GIST_ID_RE.test(serverGistId) ? serverGistId : '',
     });
   }
 
@@ -313,12 +331,27 @@ export async function handleApiRequest(
   }
 
   if (url.pathname === '/api/unlock') {
+    const ip = (req.headers.get('cf-connecting-ip') || 'unknown').trim();
+    const now = Date.now();
+    const rec = unlockAttempts.get(ip);
+    if (rec && rec.resetAt > now && rec.count >= MAX_UNLOCK_FAILS) {
+      const retrySec = Math.max(1, Math.ceil((rec.resetAt - now) / 1000));
+      return jsonResponse(
+        { error: 'Too many passcode attempts. Try again later.' },
+        429,
+        { 'Retry-After': String(retrySec) }
+      );
+    }
     const body = (await req.json().catch(() => null)) as { passcode?: unknown } | null;
     const candidate = typeof body?.passcode === 'string' ? body.passcode.trim() : '';
     if (!candidate || !(await constantTimeEqual(candidate, passcode))) {
+      const next = rec && rec.resetAt > now ? rec : { count: 0, resetAt: now + UNLOCK_WINDOW_MS };
+      next.count += 1;
+      unlockAttempts.set(ip, next);
       return jsonResponse({ error: 'Invalid passcode' }, 401);
     }
-    const expMs = Date.now() + SESSION_TTL_SEC * 1000;
+    unlockAttempts.delete(ip);
+    const expMs = now + SESSION_TTL_SEC * 1000;
     const session = await signSessionToken(passcode, expMs);
     const secure = url.protocol === 'https:' ? '; Secure' : '';
     return jsonResponse(
@@ -429,6 +462,7 @@ export async function handleApiRequest(
       const res = await fetchImpl('https://api.github.com/gists', {
         method: 'POST',
         headers: githubHeaders(ghToken),
+        signal: AbortSignal.timeout(10_000),
         body: JSON.stringify({
           description: body.description || 'CalTrack Backup',
           public: false,
@@ -445,19 +479,27 @@ export async function handleApiRequest(
       if (!rawUrl.startsWith('https://gist.githubusercontent.com/')) {
         return jsonResponse({ error: 'Invalid gist raw URL' }, 400);
       }
-      const res = await fetchImpl(rawUrl);
+      const res = await fetchImpl(rawUrl, { signal: AbortSignal.timeout(10_000) });
       if (!res.ok) return jsonResponse({ error: `GitHub raw HTTP ${res.status}` }, res.status);
       return jsonResponse({ content: await res.text() }, 200);
     }
 
-    const targetId = (body.gistId || (await readEnvSecret(env, 'GIST_ID')) || '').trim();
+    const serverGistId = (await readEnvSecret(env, 'GIST_ID')).trim();
+    const requestedId = (body.gistId ?? '').trim();
+    if (GIST_ID_RE.test(serverGistId) && requestedId && requestedId !== serverGistId) {
+      return jsonResponse({ error: 'Gist ID is pinned by server configuration' }, 403);
+    }
+    const targetId = requestedId || serverGistId;
     if (!GIST_ID_RE.test(targetId)) {
       return jsonResponse({ error: 'Invalid Gist ID format' }, 400);
     }
     const gistEndpoint = `https://api.github.com/gists/${targetId}`;
 
     if (body.action === 'get') {
-      const res = await fetchImpl(gistEndpoint, { headers: githubHeaders(ghToken) });
+      const res = await fetchImpl(gistEndpoint, {
+        headers: githubHeaders(ghToken),
+        signal: AbortSignal.timeout(10_000),
+      });
       if (!res.ok) return jsonResponse({ error: `GitHub Gist HTTP ${res.status}` }, res.status);
       return jsonResponse(await res.json(), 200);
     }
@@ -466,6 +508,7 @@ export async function handleApiRequest(
       const res = await fetchImpl(gistEndpoint, {
         method: 'PATCH',
         headers: githubHeaders(ghToken),
+        signal: AbortSignal.timeout(10_000),
         body: JSON.stringify({ files: body.files ?? {} }),
       });
       if (!res.ok) return jsonResponse({ error: `GitHub Gist HTTP ${res.status}` }, res.status);

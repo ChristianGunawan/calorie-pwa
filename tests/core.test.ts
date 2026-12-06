@@ -22,7 +22,7 @@ import {
   setUnlockHook,
   tryCompressImageUrlInRam,
 } from '../src/lookup.ts';
-import { handleApiRequest, type WorkerEnv } from '../worker/index.ts';
+import { handleApiRequest, resetUnlockRateLimit, type WorkerEnv } from '../worker/index.ts';
 import type { AppSettings, MealEntry } from '../src/types.ts';
 
 const baseSettings: AppSettings = {
@@ -332,9 +332,10 @@ test('Client AI calls same-origin /api/ai proxy and Worker handles Groq -> Silic
     new Request(`${origin}/api/status`),
     { APP_PASSCODE: { async get() { return 'secret-1234'; } } }
   );
-  const storeJson = (await storeStatus.json()) as { passcodeConfigured: boolean; bindingCount: number };
+  const storeJson = (await storeStatus.json()) as Record<string, unknown>;
   assert.equal(storeJson.passcodeConfigured, true);
-  assert.equal(storeJson.bindingCount, 1);
+  assert.equal(storeJson.groqConfigured, false);
+  assert.equal('bindingCount' in storeJson, false);
 });
 
 test('Night Recap parses meal slots/times and resolves yoshinoya+onsen egg, 7/11 apple, sakura udon', async () => {
@@ -692,5 +693,80 @@ test('Photo Scan & AI security: 401 unlock retry + photoHint, http:// block, las
 
 test('Tier 1 ignores standalone numbers so typo "kkc ffed chckn 1 leg" falls through to AI', () => {
   assert.equal(searchLocalFoods('kkc ffed chckn 1 leg', [], [], 6, true).length, 0);
+});
+
+test('Threat model hardenings: /api/unlock 429 rate limit, /api/status auth gating, and pinned GIST_ID 403', async () => {
+  resetUnlockRateLimit();
+  const origin = 'https://staging-calorie-pwa.gunawancg111.workers.dev';
+  const env: WorkerEnv = {
+    APP_PASSCODE: 'strong-passphrase-test',
+    GROQ_API_KEY: 'gsk-x',
+    GITHUB_TOKEN: 'ghp-x',
+    GIST_ID: 'abcdef0123456789',
+  };
+
+  // Unauthenticated /api/status hides provider booleans and omits bindingCount
+  const lockedStatus = (await (await handleApiRequest(new Request(`${origin}/api/status`), env)).json()) as Record<
+    string,
+    unknown
+  >;
+  assert.equal(lockedStatus.passcodeConfigured, true);
+  assert.equal(lockedStatus.authenticated, false);
+  assert.equal(lockedStatus.groqConfigured, false);
+  assert.equal(lockedStatus.gistConfigured, false);
+  assert.equal('bindingCount' in lockedStatus, false);
+
+  // 5 failed unlocks -> 6th blocked with 429 + Retry-After
+  for (let i = 0; i < 5; i++) {
+    const bad = await handleApiRequest(
+      new Request(`${origin}/api/unlock`, {
+        method: 'POST',
+        headers: { Origin: origin, 'cf-connecting-ip': '203.0.113.9', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'wrong' }),
+      }),
+      env
+    );
+    assert.equal(bad.status, 401);
+  }
+  const throttled = await handleApiRequest(
+    new Request(`${origin}/api/unlock`, {
+      method: 'POST',
+      headers: { Origin: origin, 'cf-connecting-ip': '203.0.113.9', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passcode: 'strong-passphrase-test' }),
+    }),
+    env
+  );
+  assert.equal(throttled.status, 429);
+  assert.ok(Number(throttled.headers.get('retry-after')) > 0);
+
+  // Unlock from clean IP -> /api/status reveals providers; mismatched gistId rejected with 403
+  const goodUnlock = await handleApiRequest(
+    new Request(`${origin}/api/unlock`, {
+      method: 'POST',
+      headers: { Origin: origin, 'cf-connecting-ip': '203.0.113.10', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passcode: 'strong-passphrase-test' }),
+    }),
+    env
+  );
+  assert.equal(goodUnlock.status, 200);
+  const cookie = (goodUnlock.headers.get('set-cookie') ?? '').split(';')[0];
+
+  const unlockedStatus = (await (
+    await handleApiRequest(new Request(`${origin}/api/status`, { headers: { Cookie: cookie } }), env)
+  ).json()) as Record<string, unknown>;
+  assert.equal(unlockedStatus.authenticated, true);
+  assert.equal(unlockedStatus.groqConfigured, true);
+  assert.equal(unlockedStatus.gistConfigured, true);
+
+  const otherGist = await handleApiRequest(
+    new Request(`${origin}/api/gist`, {
+      method: 'POST',
+      headers: { Origin: origin, Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'get', gistId: '1111222233334444' }),
+    }),
+    env
+  );
+  assert.equal(otherGist.status, 403);
+  resetUnlockRateLimit();
 });
 
