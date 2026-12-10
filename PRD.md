@@ -1,63 +1,104 @@
-# Lean PRD: Personal iPhone Calorie & Macro Tracker PWA
+# Lean PRD: CalTrack — Personal iPhone Calorie & Macro Tracker PWA
 
 ## 1. Overview & Scope
-- **Goal:** `$0` personal iPhone PWA hosted on **GitHub Pages** (*Safari → Add to Home Screen*), single-user, zero login or backend server.
-- **In Scope:** Photo scan (camera, upload, paste/URL — 0 bytes saved), typed meal lookup (international + JP chains), `kcal + Protein / Fat / Carbs`, Cutting-first onboarding + over-budget warnings, Today dashboard, 7-day weekly progress, 30-day instant history + `>30d` monthly `.csv` archive, 1-tap recent meals, and full meal edit/re-calculate.
-- **Out of Scope (v1):** Barcode scanning, user accounts, social features, water/fasting timers, `.xlsx` binary libraries (`SheetJS`).
+- **Goal:** `$0` personal iPhone PWA hosted on **Cloudflare Workers** (`calorie-pwa.gunawancg111.workers.dev` + `staging` preview), single-user, passcode-protected server secrets proxy, zero SaaS subscription.
+- **v1 Live on `staging`:** Photo scan (camera, library, paste/URL — `0` bytes saved), typed meal lookup (international + JP/ID presets + `tempo-food-db`), `kcal + Protein / Fat / Carbs`, Cutting-first onboarding + over-budget warnings, Today dashboard, 7-day weekly progress, 30-day instant IndexedDB history + `>30d` monthly `.csv` Private GitHub Gist archive, Night Recap bulk logging (EXIF photo times + slot/comma parsing), 1-tap recent meals, and full meal edit / Re-calculate / `Ask AI`.
+- **v2 Roadmap (Sphere-Inspired):** Voice logging, frequency-ranked food search, deficit pace presets, forgiving Streaks + Earned Skip Days + Water tracker, offline pending-sync queue indicator, Barcode scanning, Weight log & trend/projection charts, and Apple Health (Day 2).
 
-## 2. Lookup Waterfall Architecture (0-AI First)
+## 2. Lookup Waterfall Architecture (`0`-AI First)
 
 ```mermaid
 flowchart LR
-  Input["Photo or Typed Meal"] --> Mode{"Input Type?"}
+  Input["Photo / Voice / Barcode / Typed Meal"] --> Mode{"Input Type?"}
+  Mode -->|"Barcode"| OFFProd["OpenFoodFacts /api/v2/product (0 AI)"]
+  Mode -->|"Voice"| Speech["Web Speech API / Groq Whisper"] --> T1
   Mode -->|"Typed Text"| T1["Tier 1: tempo-food-db + US/ID/JP Presets + Cache (0 AI)"]
-  T1 -->|"Hit"| Confirm["Confirm & Edit (0.5x-2x) + Warning Check"]
+  T1 -->|"Hit"| Confirm["Confirm & Edit (Serving Stepper + Units) + Warning Check"]
+  OFFProd -->|"Hit"| Confirm
+  OFFProd -->|"Miss"| T3
   T1 -->|"Miss"| T2["Tier 2: USDA FDC + OpenFoodFacts Search API (0 AI)"]
   T2 -->|"Hit"| Confirm
-  T2 -->|"Miss"| T3["Tier 3: Groq Free Vision/Text"]
+  T2 -->|"Miss"| T3["Tier 3: Groq Free (qwen/qwen3.8-27b)"]
   Mode -->|"Photo (Camera / Upload / URL)"| T3
   T3 -->|"Success"| Cache["Save to Meal Cache + Confirm (Wipe Photo RAM)"]
-  T3 -->|"429 / 5xx / Network"| Toggle{"Paid Fallback On?"}
-  Toggle -->|"Yes"| T4["Tier 4: SiliconFlow Qwen-VL"]
-  Toggle -->|"No"| Manual["Manual Entry Prompt"]
+  T3 -->|"429 / 5xx / Error"| Toggle{"Paid Fallback On?"}
+  Toggle -->|"Yes"| T4["Tier 4: SiliconFlow (Qwen/Qwen3-VL-8B-Instruct)"]
+  Toggle -->|"No"| Manual["Manual Entry Row"]
   T4 --> Cache
 ```
 
 | Tier | Engine / Source | Cost | Trigger |
 | :--- | :--- | :--- | :--- |
-| **1** | **`tempo-food-db`** (7,795 international foods/drinks compacted to lazy `[name,kcal,p,f,c]` JSON) + **US/ID/JP Presets** (US cereals & meats; Indonesian TKPI *rendang, empal, sate, ayam goreng, bakso, nasi goreng, tempe, tahu, Indomie*; JP chains *Matsuya, Sukiya, Yoshinoya, McD JP, 7-Eleven/Lawson/FamilyMart* S–XL/Tokumori + ramen toppings) + **`food_cache`** | `$0` (0 AI) | Every typed query (`<2ms`, repeat meals never hit API) |
-| **2** | **USDA FoodData Central** (`api.nal.usda.gov/fdc/v1/foods/search`) + **OpenFoodFacts Search-a-licious** (`search.openfoodfacts.org/search?q=...&fields=product_name,brands,nutriments`, CORS-enabled; avoid legacy `cgi/search.pl`) | `$0` (0 AI) | Typed query misses Tier 1 |
-| **3** | **Groq** (`meta-llama/llama-4-scout-17b-16e-instruct`) | `$0` (Free tier) | All photos (`<=800px` JPEG or remote URL) & complex typed combos |
-| **4** | **SiliconFlow** (`Qwen/Qwen2.5-VL-7B-Instruct`) | Paid fallback | **Only** if Groq returns `429`/`5xx`/error AND user enables *"Allow Paid Fallback"* |
+| **1** | **`tempo-food-db`** (`7,795` foods/drinks compacted JSON) + **US/ID/JP Presets** (US cereals/meats; Indonesian TKPI; JP chains *Matsuya, Sukiya, Yoshinoya, McD JP, 7-Eleven/Lawson/FamilyMart* + ramen/udon archetypes) + **`food_cache`** (ignores standalone numbers in strict lookup) | `$0` (0 AI) | Every typed query (`<2ms`) |
+| **2** | **USDA FoodData Central** (`100g` serving normalized) + **OpenFoodFacts Search & v2 Product API** (`2-step`, CORS-enabled) | `$0` (0 AI) | Typed query misses Tier 1 (or barcode scan in v2) |
+| **3** | **Groq** (`qwen/qwen3.8-27b`, free tier, 12s upstream timeout) | `$0` (Free tier) | Photos (`<=800px` JPEG / safe `https://`), unmatched typed combos, or `Ask AI` |
+| **4** | **SiliconFlow** (`Qwen/Qwen3-VL-8B-Instruct` via `api.siliconflow.com`) | Paid fallback | **Only** if Groq fails AND *"Allow Paid Fallback"* is enabled (on by default) |
 
-## 3. Photo Input & Storage Spec (Option A, 2–3 Years)
-- **Photo Input Modes (0 Bytes Saved):**
-  - **iPhone Camera & Photo Library:** `<input type="file" accept="image/*">` (opens native iOS *Take Photo / Photo Library / Choose File*).
-  - **Website Image / URL:** Paste image from Safari clipboard or paste image URL. Resized via `<canvas>` (`<=800px` JPEG); if a remote site blocks CORS on `<canvas>`, pass the URL directly to Groq Vision.
-  - **Optional 1-Line Photo Hint:** Optional short note field (e.g., `"left half soup"`, `"pork"`, `"extra oil"`) sent with the photo to Groq Vision so hidden context adjusts `kcal` & `Fat`.
-  - **Zero Persistence:** Image bytes live in temporary RAM only during parsing and are immediately dereferenced (`null`)—never written to `IndexedDB`, `localStorage`, or GitHub Gist.
-- **Hot DB (0–30 days):** Browser `IndexedDB` (`meals_recent` JSON + `navigator.storage.persist()`).
-- **Cold DB (>30 days) + Phone-Loss Backup:** Private **GitHub Gist** (`https://api.github.com/gists/<id>`):
-  - `YYYY-MM.csv` (`id,date,time,name,source,multiplier,kcal,protein_g,fat_g,carbs_g`) for months older than 30 days—opens natively in Excel, Apple Numbers, and Google Sheets.
-  - `recent-30d.json`, `profile.json`, `food-cache.json` mirrored in background so a new iPhone restores 100% of data in 1 second.
-- **Security:** Groq key, SiliconFlow key, and GitHub Classic PAT (`gist` scope only, no expiration) live **only** in device `localStorage` (never committed to git). HTTP `401` displays a clear token-refresh banner.
+## 3. Photo Input, Storage & Security Architecture
+- **Photo Input Modes (`0` Bytes Saved):**
+  - **iPhone Camera & Photo Library:** `<input type="file" accept="image/*">` compressed in RAM via `<canvas>` (`<=800px` JPEG) + EXIF capture-time detection (`DateTimeOriginal` → `lastModified` → now).
+  - **Website Image / URL & Paste:** Paste clipboard image or `https://` URL (CORS canvas compress or direct HTTPS URL after SSRF filtering).
+  - **Zero Persistence:** Image data lives in temporary RAM only during analysis and is cleared immediately (`undefined`).
+- **Hot DB (`0–30` days):** Browser `IndexedDB` (`meals_recent` JSON + `navigator.storage.persist()`).
+- **Cold DB (`>30` days) + Phone-Loss Backup:** Private **GitHub Gist** (`YYYY-MM.csv` for `>30d` + `recent-30d.json`, `profile.json`, `food-cache.json`).
+- **Server-Side Security (`worker/index.ts`):**
+  - Secrets (`APP_PASSCODE`, `GROQ_API_KEY`, `SILICONFLOW_API_KEY`, `GITHUB_TOKEN`, optional `GIST_ID`) stored strictly in **Cloudflare Worker Secrets** (supports Secrets Store bindings), never in git, client JS, or `localStorage`.
+  - Auth & Hardening: `HttpOnly; Secure; SameSite=Strict` HMAC-SHA256 cookie (90d TTL), per-IP `/api/unlock` rate limit (`5` failures / `15m` → `429`), pre-auth `/api/status` hiding provider flags, `Origin`/`Sec-Fetch-Site` CSRF check, `1.5 MB` `/api/ai` body cap, role/schema validation + `https://` private-IP SSRF guard, pinned server `GIST_ID`, `12s`/`10s` upstream timeouts, and HSTS + strict CSP (`script-src 'self'`).
 
-## 4. Functional Requirements (EARS Format)
-- **Cutting-First Onboarding & Targets (0 AI):** Onboarding shall pre-select **`Cutting (-500 kcal)`** by default (1-tap switch to `Maintain 0` / `Bulk +300 kcal`), compute daily `kcal` via Mifflin-St Jeor from age/sex/height/weight/activity, and set default macros (`Protein 1.8g/kg`, `Fat 25% kcal`, remainder `Carbs`), all manually overridable in Onboarding & Settings.
-- **Hybrid Omnibox Typing UX (Live Suggestions + Combo Breakdown):**
-  - **As You Type (`0 AI`, `<2ms`):** Fuzzy-searches Tier 1 (`tempo-food-db` + US/ID/JP presets + `food_cache`) and shows top 5 dropdown matches; tap to pick or `+` to stack items.
-  - **Natural Combo Submit (e.g., `"mcd big mac combo L fries L coke"`):** Tapping **Analyze / Enter** splits multi-item phrases into sub-items (`Big Mac`, `Fries L`, `Coke L`), resolves each via Tier 1 → Tier 2 (Tier 3 Groq only for unmatched parts), auto-selects the nearest match, and shows a **`[Change ▾]`** top-3 variant chooser (e.g., swap `Coke L` → `Coke Zero L`) plus per-item qty/delete controls before saving.
-  - **Vague Local Dish Archetypes (e.g., `"ramen local"`, `"curry"`):** Pre-fills a middle baseline (*Shoyu Ramen ~530 kcal*) and populates **`[Change ▾]`** with major style variants (*Miso ~760 kcal*, *Tonkotsu ~850 kcal*, *Rich/Jiro ~1,200 kcal*, plus *"Left broth (-220 kcal)"*) instead of silently guessing one number.
-- **Confirm & Edit Before Save:** When Tier 1–4 returns nutrition values, the app shall show `0.5x / 0.75x / 1x / 1.25x / 1.5x / 2x` portion chips and editable `kcal/P/F/C` fields before saving.
-- **Edit & Re-calculate Logged Meals:** Saved meals optionally store itemized `items[]`; tapping any saved meal (`0–30d`) opens the Edit Meal modal to tweak a single sub-item, rewrite the meal text and tap **"Re-calculate"** (e.g., `"ramen plus egg"` → `"ramen plus 2 eggs"` or `"ramen plus seaweed"`), adjust `0.5x–2x`/macros manually, or delete—immediately updating daily/weekly totals, warnings, and Gist sync.
-- **Editable Date/Time/Slots & `🌙 Night Recap` Bulk Mode:** Every meal supports editable Date, Time, and 1-tap slot chips (`Morning/AM Snack/Lunch/Snack/Dinner/Late`); Night Recap lets you pick multiple photos (auto-reading capture time, 0 bytes saved) plus multi-line slot-aware text (`"lunch: yoshinoya with onsen egg"`) and review full-day totals before 1-tap Save All.
-- **Over-Budget Warnings (0 AI):** Where `today + pending_meal >= 90%` of daily `kcal`, `Fat`, or `Carbs`, show a yellow alert; where `> 100%`, show a red over-budget banner before and after saving.
-- **4 Core Views:** `Today` (remaining `kcal` ring, `P/F/C` bars, warning banner, 1-tap recents, photo/text bar), `Weekly` (7-day `kcal` & macro chart vs target), `History` (instant 0–30d log + lazy-load `YYYY-MM.csv` months from Gist + `.csv` export), `Settings` (goals, API keys, paid fallback toggle, Gist sync/restore).
+## 4. Functional Requirements (v1 Implemented)
+- **Cutting-First Onboarding & Live Calculator (`0` AI):** Defaults to `Cutting (-500 kcal)` (switchable to `Maintain 0` / `Bulk +300`), computes live Mifflin-St Jeor `BMR / TDEE / kcal / Protein / Fat / Carbs` on every input change (`1,200 kcal` floor).
+- **Hybrid Omnibox + Natural Combo Splitter:** Live typeahead for trailing `+` segments, natural multi-item splitting (`+`, `&`, `,`, `plus`, `and`, `with`, chain combos like `"mcd big mac combo L fries L coke"`), and vague local dish archetypes with `[Change ▾]` chooser.
+- **Confirm Meal Sheet (Single Quantity Stepper + Units):** Unified editable Meal phrase (`Re-calculate` + `Ask AI`), Date/Time + horizontally scrollable Quick Slots, single `− [qty] + × <servingLabel>` stepper, explicit `g`/`kcal` units, and over-budget banners (`>=90%` yellow, `>100%` red).
+- **Night Recap (`🌙` Bulk Mode):** Multi-photo EXIF capture times + slot/comma/semicolon single-line or multi-line batch parser (`morning`, `brunch`, `lunch`, AM/PM/evening `snack`, `dinner`, `midnight`, `9am`, `8.15pm`, `half bowl rice`, `2 pcs of apple`) + full-day review before `Save All`.
+- **4 Core Views:** `Today`, `Weekly`, `History`, `Settings` (SVG icons, automatic iOS Dark/Light mode via `ui-ux-pro-max`).
 
-## 5. Acceptance Criteria & Self-Check
-- **Photo Compression & Wipe:** Given an iPhone photo `>1 MB` or pasted image, when scanned, then it resizes to `<=800px` JPEG in RAM and the image reference is cleared immediately after macros return (`0` image bytes stored).
-- **International Tier 1/2 Lookup:** Given `"Cheerios"` or `"Rendang sapi"`, when searched in typed log, then Tier 1 (`tempo-food-db` / US-ID-JP presets) or Tier 2 (USDA / OpenFoodFacts `search.openfoodfacts.org`) resolves macros without calling Groq/SiliconFlow.
-- **Combo Breakdown & Variant Swap:** Given typed input `"mcd big mac combo L fries L coke"`, when submitted, then the app splits it into itemized rows (`Big Mac`, `Fries L`, `Coke L`) with best-match macros pre-filled and a `[Change ▾]` dropdown of close Tier 1/2 matches per item before saving.
-- **Meal Re-calculate Edit:** Given a logged meal `"ramen plus egg"`, when the user edits text to `"ramen plus seaweed"` and taps **Re-calculate** → **Save**, then Today's `kcal/P/F/C` and warning state update immediately.
-- **Waterfall Fallback:** Given Groq returns HTTP `429`, when *"Allow Paid Fallback"* is ON, retry once on SiliconFlow; when OFF, show manual-entry prompt without calling SiliconFlow.
-- **30-Day Rollover & Self-Check:** Ship a lightweight test script verifying TDEE/Cutting math, CSV round-trip serialization, 30-day rollover partitioning, meal edit recalculation, and waterfall fallback order.
+## 5. v1 Acceptance Criteria & Verification
+- Typecheck (`tsc --noEmit`), Vite production build (`npm run build`), and `16/16` unit/security tests in `tests/core.test.ts` pass cleanly (enforced by `.githooks/pre-commit`).
+
+---
+
+## 6. Competitive REA: Sphere (`getsphere.io`) & v2 Roadmap
+
+### 6.1 Sphere (`getsphere.io`) Reverse-Engineering Findings
+*Sources verified on `https://www.getsphere.io/` (`/`, `/support`, `/privacy`, `/terms`, `/mcp`) and Apple App Store (`id6759507165`):*
+- **Facts Observed on Sphere:** Native iOS app (*"Log food in seconds"*). Features single-sentence NL splitting (`"oatmeal with berries, 2 eggs, coffee"`), on-device frequency-ranked search (`"personalized by what you actually eat"`), photo + barcode scanning in one camera sheet, **Mifflin-St Jeor** onboarding plan with an editable 6-month projected weight curve (`Today → In 6 months`), a **7-day streak circle strip** earning **1 schedulable Skip Day per week** logged (plus warm guilt-free comeback UX), home `+` **water logging**, and **Apple Health** sync (writes nutrition/water/weight + reads Workouts active energy back into today's budget). Has an OAuth 2.1 remote MCP server (`/mcp`).
+- **Important Fact Check:** Despite user/App Store shorthand calling NL input "voice logging", `getsphere.io` does **not** advertise a native microphone voice pipeline — users rely on iOS keyboard dictation into the NL box (and free vs paid feature gating isn't itemized on their site). **Opportunity for CalTrack:** build true 1-tap voice + keep everything `$0` in a PWA.
+
+### 6.2 Feature-by-Feature Gap Matrix (All 9 Requested Features)
+
+| # | Requested Feature | CalTrack Current Status | Sphere Benchmark | v2 Implementation Spec (`$0`-First PWA) |
+|---|---|---|---|---|
+| **1** | **Voice logging & food search** | Text search done (`7,795` foods + presets + cache); **no voice** | NL text split + personalized frequency search + iOS dictation | **Add 1-tap Mic button** in Omnibox & Night Recap: try native Safari `SpeechRecognition` (`$0` on-device) first, fall back to recorded WebM/MP4 audio → `/api/transcribe` (Groq `whisper-large-v3-turbo`, already listed on user's Groq account) → feeds existing `splitComboQuery` / `parseRecapText`. **Search:** boost `state.cache` items by frequency count + recency (`score += logFreq * 8`). |
+| **2** | **Calorie goal & deficit calculator** | Mifflin-St Jeor + Cut/Maintain/Bulk presets done | Guided onboarding + pace selector + 6-month weight projection | Add pace chips (`Mild -250`, `Standard -500`, `Aggressive -750 kcal/day`) + live estimated weekly rate (`-0.23 / -0.45 / -0.68 kg/wk`) and 6-month projected weight preview in Onboarding & Settings. |
+| **3** | **Streaks, skip days & water** | **Missing** | 7-day circle strip, 1 Skip Day earned per 7 logged days, schedulable skip days, `+` water log | **Streaks & Skip Days:** Computed locally from logged dates + `skip_days[]` (earn `1` Skip Day per `7` logged days, max banked e.g. `3`, schedulable for today/upcoming rest days, guilt-free reset banner on gaps). Render compact 7-day strip (`✓` green logged, `S` amber skip) on `Today`. **Water:** Quick `+250 ml` / `+500 ml` chips + slim daily hydration bar (configurable target, default `2,500 ml`). |
+| **4** | **Offline logging** | Works via Service Worker + IndexedDB (`Tier 1`); no queue UI | Works offline, syncs later | Add `pendingSyncCount` indicator (`Offline · N queued` badge in header) + `window.addEventListener('online', runBackgroundSync)` auto-flush to Gist when reconnected. |
+| **5** | **Photo logging** | **Done** (`0` bytes persisted, camera/library/paste/URL, hint, Groq → SiliconFlow) | AI plate photo → editable item breakdown | Already matches/beats Sphere (includes `0`-byte RAM guarantee, custom note hints, and multi-photo Night Recap EXIF timestamps). |
+| **6** | **Barcode scanning** | **Missing** (`OFF v2 product API` already implemented in `lookup.ts`) | Shared Photo + Barcode camera | Scan EAN/UPC → `$0` OpenFoodFacts `/api/v2/product/{code}.json` (`0 AI`). **iOS Safari Caveat:** iOS Safari does **not** expose `window.BarcodeDetector` natively — see Open Decision #1 below (`lightweight barcode library` vs `Photo-to-Groq fallback`). |
+| **7** | **Macro tracking** | **Done** (`P / F / C` bars, targets, per-item grams, warnings) | `P / F / C` rings & gram goals | Complete for single-day & per-item; surface Weekly macro averages alongside kcal in `Weekly`. |
+| **8** | **Progress & weight charts** | 7-day kcal bar chart done; **no weight log or trend curve** | Weight history + 6-month projection curve | Add 1-tap `Log Weight (kg)` card (`Today` or `Weekly`), store `weight_logs` in IndexedDB + `weight.csv` in Gist, and add `7d / 30d / 6m` SVG line chart comparing **Actual Weight** vs **Projected Cutting Curve** (`7,700 kcal ≈ 1 kg`). |
+| **9** | **Apple Health (Day 2)** | **Missing — Hard PWA Boundary** | Read Workouts Active Energy (`+cal earned`), write nutrition/water/weight | Browser PWAs on iOS **cannot** access HealthKit directly (`webkit` sandbox). **Two viable paths** — see Open Decision #2 below (**Path A: `$0` iOS Shortcuts Bridge** vs **Path B: `$99/yr` Capacitor Native iOS App**). |
+
+### 6.3 Proposed v2 Data Model Additions (`types.ts`, `storage.ts`, Gist)
+- **`water_logs` (IndexedDB + Gist):** `{ date: string; ml: number; updatedAt: string }` (included in `recent-30d.json` and daily `.csv` summary or `water-weight.csv`).
+- **`weight_logs` (IndexedDB + Gist):** `{ date: string; kg: number; source: 'manual' | 'health_shortcut'; updatedAt: string }` (synced to `weight.csv` in Gist).
+- **`UserProfile` additions:** `waterTargetMl` (default `2500`), `targetPaceKcal` (`-500`), `activeEnergyBonusKcal` (for optional Day-2 Workout energy), `skipDays: string[]` (`YYYY-MM-DD`), `healthBridgeTokenHash` (if Path A Shortcuts enabled).
+- **`FoodCandidate` frequency boost:** Track `{ useCount: number; lastUsedAt: string }` on cached items so repeated foods rise to #1 instantly.
+
+### 6.4 Phased Delivery Plan
+- **Phase 2A (`$0`, zero new npm dependencies — high daily ROI):**
+  1. Frequency-ranked Tier 1 search + offline pending-sync badge & auto-reconnect flush.
+  2. Deficit pace presets (`-250 / -500 / -750 kcal`) + Weight Log (`kg`) + `Weekly` SVG Weight & Projection chart.
+  3. 7-day Streak strip + Earned Skip Days (`1` per `7` logged days) + 1-tap Water bar (`+250 ml` / `+500 ml`).
+  4. 1-tap Voice Logging (Safari Web Speech API + `/api/transcribe` Groq `whisper-large-v3-turbo` fallback).
+- **Phase 2B (Packaged Food Scanning):**
+  5. Unified Photo + Barcode mode inside `Photo Scan` (`OpenFoodFacts` product lookup at `0 AI`).
+- **Phase 2C (Day 2 — Apple Health Ecosystem):**
+  6. Apple Health bridge per chosen option below (`GET /api/health` / `POST /api/health` authenticated for iOS Shortcuts, or Capacitor native shell).
+
+### 6.5 Open Decisions Before Coding v2
+1. **Barcode Scanner on iPhone Safari (iOS lacks native `BarcodeDetector`):**
+   - **Option 1A (Recommended Ponytail, zero cost, ~60KB gzip):** Use a small WASM/JS barcode detector (`barcode-detector` polyfill or `html5-qrcode`) for instant live camera EAN/UPC → `0 AI` OpenFoodFacts lookup, with Photo AI fallback if barcode isn't in OFF.
+   - **Option 1B (Zero new dependencies):** Take a barcode photo and let Groq Vision read the digits → OpenFoodFacts lookup (slightly slower ~1.5s, zero library added).
+2. **Apple Health (Day 2) Architecture:**
+   - **Option 2A (`$0`, No Mac/Xcode/App Store review):** **iOS Shortcuts Automation Bridge** — tiny token-protected Worker endpoint (`POST /api/health` + `GET /api/health/today`). A 1-time iPhone Shortcut auto-syncs Apple Health Active Energy + Weight in & writes Calories/Macros/Water back to Apple Health nightly or on app open.
+   - **Option 2B (`$99/yr` Apple Developer Account):** Wrap the exact Vite app in **Capacitor** with a HealthKit plugin and sideload/TestFlight to iPhone for native in-app HealthKit sync.
