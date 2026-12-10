@@ -1,16 +1,29 @@
 name: CI
+run-name: "${{ github.event_name == 'pull_request' && format('PR #{0} [{1}->{2}] {3}', github.event.pull_request.number, github.head_ref, github.base_ref, github.event.pull_request.title) || format('CI #{0} [{1}] {2}', github.run_number, github.ref_name, github.event_name) }}"
 
 on:
   push:
     branches: [main, staging]
   pull_request:
     branches: [main, staging]
+    types: [opened, edited, synchronize, reopened]
   workflow_dispatch:
 
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
+      - name: Validate PR title convention
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if printf '%s\n' "$PR_TITLE" | grep -Eq '^(feat|fix|refactor|perf|test|docs|chore|ci|sec|release|revert)\([a-z0-9.,-]+\)!?: .{5,90}$'; then
+            exit 0
+          fi
+          echo "Invalid PR title: $PR_TITLE"
+          echo "Expected: <type>(<scope>): <5-90 char summary>"
+          exit 1
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -20,3 +33,11 @@ jobs:
       - run: npm test
       - run: npm run typecheck
       - run: npm run build
+      - name: Write version trace summary
+        run: |
+          {
+            echo "### Build Trace"
+            echo "- **Version:** \`$(node -p "require('./package.json').version")\`"
+            echo "- **Branch:** \`${GITHUB_REF_NAME}\`"
+            echo "- **Commit:** \`$(git rev-parse --short HEAD)\` — $(git log -1 --pretty=%s)"
+          } >> "$GITHUB_STEP_SUMMARY"

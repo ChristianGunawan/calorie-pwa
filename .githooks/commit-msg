@@ -1,0 +1,19 @@
+#!/usr/bin/env sh
+set -eu
+
+msg="$(grep -v '^#' "$1" | head -n 1 | tr -d '\r' || true)"
+
+case "$msg" in
+  Merge\ *|Revert\ \"*) exit 0 ;;
+esac
+
+re='^(feat|fix|refactor|perf|test|docs|chore|ci|sec|release|revert)\([a-z0-9.,-]+\)!?: .{5,90}$'
+if printf '%s\n' "$msg" | grep -Eq "$re"; then
+  exit 0
+fi
+
+echo "ERROR: Invalid commit message: $msg" >&2
+echo "Expected: <type>(<scope>): <5-90 char summary>" >&2
+echo "Types: feat|fix|refactor|perf|test|docs|chore|ci|sec|release|revert" >&2
+echo "Examples: fix(worker): block .localhost | feat(recap): parse CJK | release(v1.1.0): staging to main" >&2
+exit 1
