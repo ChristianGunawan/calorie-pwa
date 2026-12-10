@@ -233,14 +233,118 @@ function scoreTokens(queryTokens: string[], text: string, minMatched = 1): numbe
   return score;
 }
 
-const CONTAINER_FILLER_RE =
-  /^(?:pcs?|pieces?|slices?|bowls?|cups?|plates?|packs?|bottles?|cans?)\s+(?:of\s+)?/i;
+const UNIT_NORMALIZE: Record<string, string> = {
+  g: 'g',
+  gram: 'g',
+  grams: 'g',
+  ml: 'ml',
+  pc: 'pc',
+  pcs: 'pc',
+  piece: 'pc',
+  pieces: 'pc',
+  slice: 'slice',
+  slices: 'slice',
+  tsp: 'tsp',
+  teaspoon: 'tsp',
+  teaspoons: 'tsp',
+  tbsp: 'tbsp',
+  tablespoon: 'tbsp',
+  tablespoons: 'tbsp',
+  cup: 'cup',
+  cups: 'cup',
+  bowl: 'bowl',
+  bowls: 'bowl',
+  plate: 'plate',
+  plates: 'plate',
+  pack: 'pack',
+  packs: 'pack',
+  bottle: 'bottle',
+  bottles: 'bottle',
+  can: 'can',
+  cans: 'can',
+  oz: 'oz',
+};
 
-export function extractLeadingQuantity(part: string): { qty: number; cleanQuery: string } {
+const COUNT_UNIT_RE =
+  'pcs?|pieces?|slices?|teaspoons?|tsp|tablespoons?|tbsp|cups?|bowls?|plates?|packs?|bottles?|cans?|oz';
+
+const SEARCH_IGNORE_WORDS = new Set([
+  ...Object.keys(UNIT_NORMALIZE),
+  'kg',
+  'lb',
+  'serving',
+  'servings',
+  'of',
+  'with',
+  'from',
+  'at',
+  'the',
+  'a',
+  'an',
+]);
+
+const CONDIMENT_PENALTY_WORDS = [
+  'sauce',
+  'dipping',
+  'seasoning',
+  'dressing',
+  'powder',
+  'mix',
+  'broth',
+  'soup',
+  'milk',
+  'butter',
+  'oil',
+  'jam',
+  'squash',
+];
+
+export interface ParsedFoodQuantity {
+  qty: number;
+  grams?: number;
+  unit?: string;
+  cleanQuery: string;
+}
+
+/** Parses leading or trailing count/weight/unit expressions (e.g. "almond 200g", "pizza 2 slices", "2 pcs of apple"). */
+export function parseFoodQuantity(part: string): ParsedFoodQuantity {
   const trimmed = part.trim();
+  if (!trimmed) return { qty: 1, cleanQuery: '' };
+
+  // 1. Trailing or leading metric weight (200g / 150 ml)
+  const leadWeight = /^(\d+(?:\.\d+)?)\s*(g|grams?|ml)\b\s*(?:of\s+)?(.+)$/i.exec(trimmed);
+  if (leadWeight) {
+    const val = Number(leadWeight[1]);
+    if (Number.isFinite(val) && val > 0 && val <= 5000) {
+      const unit = leadWeight[2].toLowerCase().startsWith('m') ? 'ml' : 'g';
+      return { qty: 1, grams: val, unit, cleanQuery: leadWeight[3].trim() };
+    }
+  }
+  const trailWeight = /^(.+?)\s+(\d+(?:\.\d+)?)\s*(g|grams?|ml)$/i.exec(trimmed);
+  if (trailWeight) {
+    const val = Number(trailWeight[2]);
+    if (Number.isFinite(val) && val > 0 && val <= 5000) {
+      const unit = trailWeight[3].toLowerCase().startsWith('m') ? 'ml' : 'g';
+      return { qty: 1, grams: val, unit, cleanQuery: trailWeight[1].trim() };
+    }
+  }
+
+  // 2. Trailing count + unit ("pizza 2 slices", "skippy 1 teaspoon")
+  const trailCountUnit = new RegExp(
+    `^(.+?)\\s+(\\d+(?:\\.\\d+)?)\\s*[x×]?\\s*(${COUNT_UNIT_RE})$`,
+    'i'
+  ).exec(trimmed);
+  if (trailCountUnit) {
+    const val = Number(trailCountUnit[2]);
+    if (Number.isFinite(val) && val > 0 && val <= 50) {
+      const unit = UNIT_NORMALIZE[trailCountUnit[3].toLowerCase()];
+      return { qty: val, unit, cleanQuery: trailCountUnit[1].trim() };
+    }
+  }
+
+  // 3. Leading half / fraction / numeric count (+ optional unit)
   let qty = 1;
   let body = '';
-
   const halfMatch = /^half\b(?:\s+(?:a|an|of))?\s+(.+)$/i.exec(trimmed);
   const fracMatch = /^(\d+)\s*\/\s*(\d+)\s+(.+)$/.exec(trimmed);
   const numMatch = /^(\d+(?:\.\d+)?)\s*[x×]?\s+(.+)$/i.exec(trimmed);
@@ -263,8 +367,40 @@ export function extractLeadingQuantity(part: string): { qty: number; cleanQuery:
     return { qty: 1, cleanQuery: trimmed };
   }
 
-  const rest = body.replace(CONTAINER_FILLER_RE, '').trim();
-  return { qty, cleanQuery: rest || body.trim() };
+  const unitPrefix = new RegExp(`^(${COUNT_UNIT_RE})\\s+(?:of\\s+)?`, 'i').exec(body);
+  const unit = unitPrefix ? UNIT_NORMALIZE[unitPrefix[1].toLowerCase()] : undefined;
+  const rest = (unitPrefix ? body.slice(unitPrefix[0].length) : body).trim();
+  return { qty, unit, cleanQuery: rest || body.trim() };
+}
+
+export function extractLeadingQuantity(part: string): { qty: number; cleanQuery: string } {
+  const { qty, cleanQuery } = parseFoodQuantity(part);
+  return { qty, cleanQuery };
+}
+
+function adjustCandidateScore(
+  qTokens: string[],
+  qNorm: string,
+  candidateName: string,
+  baseScore: number
+): number {
+  const cleanName = normalizeText(candidateName.replace(/\([^)]*\)/g, ' '));
+  if (!cleanName) return baseScore;
+  const candWords = cleanName.split(' ').filter(Boolean);
+  let score = baseScore;
+  if (cleanName === qNorm) score += 40;
+  else if (cleanName.startsWith(`${qNorm} `) || candWords[0] === qTokens[0]) score += 14;
+
+  const extraWords = Math.max(0, candWords.length - qTokens.length);
+  score -= Math.min(12, extraWords * 2);
+
+  for (const pw of CONDIMENT_PENALTY_WORDS) {
+    if (candWords.includes(pw) && !qTokens.includes(pw)) {
+      score -= 32;
+      break;
+    }
+  }
+  return score;
 }
 
 /**
@@ -278,26 +414,33 @@ export function searchLocalFoods(
   limit = 6,
   strict = false
 ): FoodCandidate[] {
-  const { cleanQuery } = extractLeadingQuantity(rawQuery);
+  const { cleanQuery } = parseFoodQuantity(rawQuery);
   const qNorm = normalizeText(cleanQuery);
   if (!qNorm) return [];
-  const qTokens = qNorm.split(' ').filter((t) => Boolean(t) && !/^\d+(?:\.\d+)?$/.test(t));
+  const qTokens = qNorm
+    .split(' ')
+    .filter((t) => Boolean(t) && !/^\d+(?:\.\d+)?$/.test(t) && !SEARCH_IGNORE_WORDS.has(t));
   if (qTokens.length === 0) return [];
+  const qCoreNorm = qTokens.join(' ');
 
   const scored: Array<{ score: number; candidate: FoodCandidate; group?: string }> = [];
 
   for (const item of cache) {
-    let score = scoreTokens(qTokens, `${item.name} ${item.servingLabel}`);
-    if (normalizeText(item.name) === qNorm) score += 35;
-    if (score > 0) scored.push({ score: score + 4, candidate: item });
+    const base = scoreTokens(qTokens, item.name.replace(/\([^)]*\)/g, ' '));
+    if (base <= 0) continue;
+    const adj = adjustCandidateScore(qTokens, qCoreNorm, item.name, base) + 4;
+    if (!strict || adj >= 14) scored.push({ score: adj, candidate: item });
   }
 
   for (const preset of PRESET_FOODS) {
-    const searchStr = `${preset.name} ${preset.aliases.join(' ')} ${preset.servingLabel}`;
-    let score = scoreTokens(qTokens, searchStr);
-    if (preset.aliases.some((a) => normalizeText(a) === qNorm)) score += 30;
-    if (score > 0) {
-      scored.push({ score: score + 2, candidate: presetToCandidate(preset), group: preset.archetypeGroup });
+    const cleanPresetName = preset.name.replace(/\([^)]*\)/g, ' ');
+    const searchStr = `${cleanPresetName} ${preset.aliases.join(' ')}`;
+    const base = scoreTokens(qTokens, searchStr);
+    if (base <= 0) continue;
+    let adj = adjustCandidateScore(qTokens, qCoreNorm, preset.name, base) + 2;
+    if (preset.aliases.some((a) => normalizeText(a) === qCoreNorm)) adj += 30;
+    if (!strict || adj >= 14) {
+      scored.push({ score: adj, candidate: presetToCandidate(preset), group: preset.archetypeGroup });
     }
   }
 
@@ -305,10 +448,12 @@ export function searchLocalFoods(
   const minTempo = strict ? Math.min(2, qTokens.length) : 1;
   for (let i = 0; i < tempoTuples.length; i++) {
     const [name, kcal, proteinG, fatG, carbsG] = tempoTuples[i];
-    const score = scoreTokens(qTokens, name, minTempo);
-    if (score >= 18) {
+    const base = scoreTokens(qTokens, name, minTempo);
+    if (base < 18) continue;
+    const adj = adjustCandidateScore(qTokens, qCoreNorm, name, base);
+    if (adj >= 14) {
       scored.push({
-        score,
+        score: adj,
         candidate: {
           id: `tempo-${i}`,
           name,

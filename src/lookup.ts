@@ -1,6 +1,7 @@
 import {
   currentTimeStr,
   extractLeadingQuantity,
+  parseFoodQuantity,
   round1,
   searchLocalFoods,
   splitComboQuery,
@@ -135,6 +136,58 @@ function normalizeOffNutriment(
   return Number.isFinite(per100Val) ? per100Val : 0;
 }
 
+const CONDIMENT_FILTER_RE = /\b(?:sauce|dipping|seasoning|dressing|powder|mix)\b/i;
+const STRICT_UNIT_SET = new Set(['g', 'ml', 'tsp', 'tbsp', 'cup', 'oz', 'slice']);
+
+function isCondimentMismatch(name: string, query: string): boolean {
+  const m = CONDIMENT_FILTER_RE.exec(name);
+  if (!m) return false;
+  return !new RegExp(`\\b${m[0]}\\b`, 'i').test(query);
+}
+
+function servingMatchesUnit(servingLabel: string, unit: string): boolean {
+  const s = servingLabel.toLowerCase();
+  switch (unit) {
+    case 'g':
+    case 'ml':
+      return /\b100\s*(?:g|ml)\b/.test(s);
+    case 'slice':
+      return /\bslices?\b/.test(s);
+    case 'tsp':
+      return /\b(?:tsp|teaspoons?)\b/.test(s);
+    case 'tbsp':
+      return /\b(?:tbsp|tablespoons?)\b/.test(s);
+    case 'cup':
+      return /\bcups?\b/.test(s);
+    case 'oz':
+      return /\boz\b/.test(s);
+    case 'bowl':
+      return /\b(?:bowl|plate|serving|order)\b/.test(s);
+    case 'pc':
+      return /\b(?:pcs?|pieces?|egg|eggs|rice ball)\b/.test(s) || /^1\b/.test(s);
+    default:
+      return true;
+  }
+}
+
+function pickBestUnitMatch(
+  hits: FoodCandidate[],
+  parsed: { qty: number; grams?: number; unit?: string }
+): { selected: FoodCandidate; qty: number } | null {
+  if (hits.length === 0) return null;
+  if (parsed.grams) {
+    const match100 = hits.find((h) => servingMatchesUnit(h.servingLabel, 'g'));
+    if (match100) return { selected: match100, qty: Math.max(0.25, round1(parsed.grams / 100)) };
+    return null;
+  }
+  if (parsed.unit && STRICT_UNIT_SET.has(parsed.unit)) {
+    const matched = hits.find((h) => servingMatchesUnit(h.servingLabel, parsed.unit!));
+    if (matched) return { selected: matched, qty: parsed.qty };
+    return null;
+  }
+  return { selected: hits[0], qty: parsed.qty };
+}
+
 export async function searchTier2Apis(
   query: string,
   fetchImpl: typeof fetch = fetch
@@ -160,6 +213,7 @@ export async function searchTier2Apis(
         const byId = new Map((f.foodNutrients ?? []).map((n) => [n.nutrientId, Number(n.value) || 0]));
         const kcal = Math.round(byId.get(1008) ?? 0);
         if (kcal <= 0) continue;
+        if (isCondimentMismatch(f.description, q)) continue;
         usdaResults.push({
           id: `usda-${f.fdcId}`,
           name: f.description,
@@ -207,9 +261,11 @@ export async function searchTier2Apis(
           const preferServing = Number(p.nutriments['energy-kcal_serving']) > 0;
           const kcal = Math.round(normalizeOffNutriment(p.nutriments, 'energy-kcal', preferServing));
           if (kcal <= 0) return;
+          const offName = p.brands ? `${p.product_name ?? q} (${p.brands})` : p.product_name ?? q;
+          if (isCondimentMismatch(offName, q)) return;
           offResults.push({
             id: `off-${code}`,
-            name: p.brands ? `${p.product_name ?? q} (${p.brands})` : p.product_name ?? q,
+            name: offName,
             servingLabel: preferServing && p.serving_size ? p.serving_size : '100g',
             kcal,
             proteinG: round1(normalizeOffNutriment(p.nutriments, 'proteins', preferServing)),
@@ -388,30 +444,32 @@ export async function resolveTypedMeal(
 
   for (let idx = 0; idx < parts.length; idx++) {
     const part = parts[idx];
-    const { qty, cleanQuery } = extractLeadingQuantity(part);
-    const localHits = searchLocalFoods(cleanQuery, deps.cache, deps.tempoTuples, 6, true);
-    if (localHits.length > 0) {
-      usedSources.add(localHits[0].source);
+    const parsedQty = parseFoodQuantity(part);
+    const localHits = searchLocalFoods(parsedQty.cleanQuery, deps.cache, deps.tempoTuples, 6, true);
+    const localPick = pickBestUnitMatch(localHits, parsedQty);
+    if (localPick) {
+      usedSources.add(localPick.selected.source);
       subItems.push({
         id: `part-${idx}-${Date.now()}`,
         query: part,
-        selected: localHits[0],
-        qty,
+        selected: localPick.selected,
+        qty: localPick.qty,
         candidates: localHits,
       });
       continue;
     }
 
     if (!deps.skipRemote) {
-      const apiHits = await searchTier2Apis(cleanQuery, deps.fetchImpl);
-      if (apiHits.length > 0) {
-        usedSources.add(apiHits[0].source);
-        deps.onCacheLearn?.(apiHits[0]);
+      const apiHits = await searchTier2Apis(parsedQty.cleanQuery, deps.fetchImpl);
+      const apiPick = pickBestUnitMatch(apiHits, parsedQty);
+      if (apiPick) {
+        usedSources.add(apiPick.selected.source);
+        deps.onCacheLearn?.(apiPick.selected);
         subItems.push({
           id: `part-${idx}-${Date.now()}`,
           query: part,
-          selected: apiHits[0],
-          qty,
+          selected: apiPick.selected,
+          qty: apiPick.qty,
           candidates: apiHits,
         });
         continue;

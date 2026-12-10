@@ -7,6 +7,7 @@ import {
   extractLeadingQuantity,
   parseMealsCsv,
   parseRecapLine,
+  parseFoodQuantity,
   parseRecapText,
   partitionMealsBy30Days,
   recomputeMealTotals,
@@ -768,5 +769,102 @@ test('Threat model hardenings: /api/unlock 429 rate limit, /api/status auth gati
   );
   assert.equal(otherGist.status, 403);
   resetUnlockRateLimit();
+});
+
+test('Night Recap regression: almond 200g, skippy 1 teaspoon, pizza 2 slices, gyoza, pasta resolve accurately without unit/sauce hijack', async () => {
+  assert.deepEqual(parseFoodQuantity('almond 200g'), { qty: 1, grams: 200, unit: 'g', cleanQuery: 'almond' });
+  assert.deepEqual(parseFoodQuantity('pizza 2 slices'), { qty: 2, unit: 'slice', cleanQuery: 'pizza' });
+  assert.deepEqual(parseFoodQuantity('skippy 1 teaspoon'), { qty: 1, unit: 'tsp', cleanQuery: 'skippy' });
+
+  const sampleTempo: Array<[string, number, number, number, number]> = [
+    ['Almond milk', 24, 0.8, 1.2, 3],
+    ['Almond', 579, 21.2, 49.9, 21.6],
+    ['Milk soup with pasta', 92, 4.2, 2.4, 13.8],
+    ['Pasta, cooked, with added salt', 157, 5.8, 0.9, 30.6],
+  ];
+  const poisonedCache = [
+    {
+      id: 'cache-gyoza-sauce',
+      name: 'GYOZA DIPPING SAUCE, GYOZA',
+      servingLabel: '1 tbsp (15ml)',
+      kcal: 133,
+      proteinG: 3.3,
+      fatG: 0,
+      carbsG: 33.3,
+      source: 'cache' as const,
+    },
+    {
+      id: 'cache-skippy-2tbsp',
+      name: 'Skippy Super Crunchy Peanut Butter',
+      servingLabel: '2 tbsp (32g)',
+      kcal: 190,
+      proteinG: 7,
+      fatG: 16,
+      carbsG: 6,
+      source: 'cache' as const,
+    },
+  ];
+
+  const lines = parseRecapText(
+    'breakfast ramen local with gyoza and egg, snack almond 200g and skippy 1 teaspoon, dinner pizza 2 slices and pasta'
+  );
+  assert.deepEqual(
+    lines.map((l) => l.time),
+    ['08:00', '10:30', '19:00']
+  );
+
+  // 1) breakfast -> Shoyu Ramen + Gyoza (NOT dipping sauce) + Boiled Egg
+  const bfast = await resolveTypedMeal(lines[0].cleanFoodQuery, {
+    cache: poisonedCache,
+    tempoTuples: sampleTempo,
+    settings: baseSettings,
+    skipRemote: true,
+  });
+  assert.ok(bfast.items[0].selected.name.includes('Shoyu Ramen'));
+  assert.ok(bfast.items[1].selected.name.includes('Gyoza'));
+  assert.equal(bfast.items[1].selected.name.includes('DIPPING SAUCE'), false);
+  assert.ok(bfast.items[2].selected.name.includes('Egg'));
+
+  // 2) snack -> Almond qty=2 (200g = 1158 kcal, NOT Steak) + Skippy 1 tsp routed to AI (32 kcal, NOT cached 2 tbsp 190 kcal)
+  let aiQuerySent = '';
+  const snack = await resolveTypedMeal(lines[1].cleanFoodQuery, {
+    cache: poisonedCache,
+    tempoTuples: sampleTempo,
+    settings: baseSettings,
+    fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      if (u === './api/ai') {
+        aiQuerySent = String(init?.body ?? '');
+        return new Response(
+          JSON.stringify({
+            source: 'groq',
+            content: JSON.stringify({
+              mealName: 'Skippy Peanut Butter (1 tsp)',
+              items: [{ name: 'Skippy Peanut Butter', servingLabel: '1 tsp (5g)', qty: 1, kcal: 32, proteinG: 1.2, fatG: 2.7, carbsG: 1 }],
+            }),
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch,
+  });
+  assert.equal(snack.items[0].selected.name, 'Almond');
+  assert.equal(snack.items[0].qty, 2);
+  assert.equal(Math.round(snack.items[0].selected.kcal * snack.items[0].qty), 1158);
+  assert.ok(aiQuerySent.includes('skippy 1 teaspoon'));
+  assert.equal(snack.items[1].selected.kcal, 32);
+
+  // 3) dinner -> Pizza qty=2 slices (NOT Tempe Goreng) + Pasta (NOT Milk soup with pasta)
+  const dinner = await resolveTypedMeal(lines[2].cleanFoodQuery, {
+    cache: poisonedCache,
+    tempoTuples: sampleTempo,
+    settings: baseSettings,
+    skipRemote: true,
+  });
+  assert.ok(dinner.items[0].selected.name.includes('Pizza'));
+  assert.equal(dinner.items[0].qty, 2);
+  assert.ok(dinner.items[1].selected.name.includes('Pasta'));
+  assert.equal(dinner.items[1].selected.name.includes('Milk soup'), false);
 });
 
