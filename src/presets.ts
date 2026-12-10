@@ -690,4 +690,14 @@ export const PRESET_FOODS: PresetFood[] = [
     fatG: 4.0,
     carbsG: 75.0,
   },
+  {
+    id: 'jp-miso-soup',
+    name: 'Miso Soup',
+    aliases: ['miso soup', 'misoshiru'],
+    servingLabel: '1 bowl (200ml)',
+    kcal: 45,
+    proteinG: 3.0,
+    fatG: 1.5,
+    carbsG: 5.0,
+  },
 ];

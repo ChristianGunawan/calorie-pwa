@@ -311,22 +311,24 @@ export function parseFoodQuantity(part: string): ParsedFoodQuantity {
   const trimmed = part.trim();
   if (!trimmed) return { qty: 1, cleanQuery: '' };
 
-  // 1. Trailing or leading metric weight (200g / 150 ml)
-  const leadWeight = /^(\d+(?:\.\d+)?)\s*(g|grams?|ml)\b\s*(?:of\s+)?(.+)$/i.exec(trimmed);
+  // 1. Trailing or leading metric weight (200g / 0.5kg / 150 ml)
+  const normWeight = (numStr: string, rawUnit: string): { grams: number; unit: 'g' | 'ml' } | null => {
+    const val = Number(numStr);
+    const u = rawUnit.toLowerCase();
+    const isKg = u === 'kg';
+    const grams = isKg ? Math.round(val * 1000) : val;
+    if (!Number.isFinite(grams) || grams <= 0 || grams > 5000) return null;
+    return { grams, unit: u.startsWith('m') ? 'ml' : 'g' };
+  };
+  const leadWeight = /^(\d+(?:\.\d+)?)\s*(g|grams?|kg|ml)\b\s*(?:of\s+)?(.+)$/i.exec(trimmed);
   if (leadWeight) {
-    const val = Number(leadWeight[1]);
-    if (Number.isFinite(val) && val > 0 && val <= 5000) {
-      const unit = leadWeight[2].toLowerCase().startsWith('m') ? 'ml' : 'g';
-      return { qty: 1, grams: val, unit, cleanQuery: leadWeight[3].trim() };
-    }
+    const w = normWeight(leadWeight[1], leadWeight[2]);
+    if (w) return { qty: 1, grams: w.grams, unit: w.unit, cleanQuery: leadWeight[3].trim() };
   }
-  const trailWeight = /^(.+?)\s+(\d+(?:\.\d+)?)\s*(g|grams?|ml)$/i.exec(trimmed);
+  const trailWeight = /^(.+?)\s+(\d+(?:\.\d+)?)\s*(g|grams?|kg|ml)$/i.exec(trimmed);
   if (trailWeight) {
-    const val = Number(trailWeight[2]);
-    if (Number.isFinite(val) && val > 0 && val <= 5000) {
-      const unit = trailWeight[3].toLowerCase().startsWith('m') ? 'ml' : 'g';
-      return { qty: 1, grams: val, unit, cleanQuery: trailWeight[1].trim() };
-    }
+    const w = normWeight(trailWeight[2], trailWeight[3]);
+    if (w) return { qty: 1, grams: w.grams, unit: w.unit, cleanQuery: trailWeight[1].trim() };
   }
 
   // 2. Trailing count + unit ("pizza 2 slices", "skippy 1 teaspoon")
@@ -646,13 +648,22 @@ function splitNaturalClause(clause: string): string[] {
  * Splits explicit combos ("ramen plus egg", "steak, rice") and natural chain combos
  * ("mcd big mac combo L fries L coke") into sub-item query strings.
  */
+const COMPOUND_AND_RE =
+  /\b(?:mac(?:aroni)?\s+and\s+cheese|fish\s+and\s+chips|peanut\s+butter\s+and\s+jelly|rice\s+and\s+beans|cookies\s+and\s+cream|bread\s+and\s+butter)\b/gi;
+
 export function splitComboQuery(rawQuery: string): string[] {
   const cleaned = rawQuery.trim();
   if (!cleaned) return [];
 
-  const explicitParts = cleaned
+  const savedCompounds: string[] = [];
+  const masked = cleaned.replace(COMPOUND_AND_RE, (m) => {
+    const idx = savedCompounds.push(m) - 1;
+    return `__CMP_${idx}__`;
+  });
+
+  const explicitParts = masked
     .split(/\s*(?:\+|&|(?<!\d),(?!\d)|;|\bplus\b|\band\b|\bwith\b)\s*/i)
-    .map((p) => p.trim())
+    .map((p) => p.replace(/__CMP_(\d+)__/g, (_, i) => savedCompounds[Number(i)] ?? '').trim())
     .filter(Boolean);
 
   const out: string[] = [];
@@ -784,6 +795,12 @@ export function parseRecapLine(
     for (const slot of RECAP_SLOT_PATTERNS) {
       const m = slot.re.exec(line);
       if (m) {
+        const remainder = line.slice(m[0].length).replace(/^(?:[:\-–]\s*)+/, '').trim();
+        // If user literally logged "tea" with no food after it, keep "tea" as the food item.
+        if (!remainder && /\btea\b/i.test(m[0])) {
+          time = slot.time;
+          break;
+        }
         time = slot.time;
         line = line.slice(m[0].length).trim();
         break;
@@ -791,20 +808,20 @@ export function parseRecapLine(
     }
   }
 
-  line = line
-    .replace(/^(?:[:\-–]\s*)+/, '')
-    .replace(/^(?:i\s+(?:ate|eat|had|type|typed|photo|took)\s+|at\s+|from\s+)/i, '')
-    .trim();
+  const stripQuotes = (v: string): string =>
+    (v.startsWith('"') && v.endsWith('"')) ||
+    (v.startsWith("'") && v.endsWith("'")) ||
+    (v.startsWith('“') && v.endsWith('”')) ||
+    (v.startsWith('‘') && v.endsWith('’'))
+      ? v.slice(1, -1).trim()
+      : v;
 
-  if (
-    (line.startsWith('"') && line.endsWith('"')) ||
-    (line.startsWith("'") && line.endsWith("'")) ||
-    (line.startsWith('“') && line.endsWith('”')) ||
-    (line.startsWith('‘') && line.endsWith('’'))
-  ) {
-    line = line.slice(1, -1).trim();
-  }
-  line = line.replace(/[.,!]+$/, '').trim();
+  line = stripQuotes(line.replace(/^(?:[:\-–]\s*)+/, '').trim());
+  line = stripQuotes(
+    line.replace(/^(?:i\s+(?:ate|eat|had|type|typed|photo|took)\s+|at\s+|from\s+)/i, '').trim()
+  )
+    .replace(/[.,!]+$/, '')
+    .trim();
 
   if (!/[a-z0-9]/i.test(line)) return null;
   return { time, cleanFoodQuery: line };

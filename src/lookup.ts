@@ -176,8 +176,15 @@ function pickBestUnitMatch(
 ): { selected: FoodCandidate; qty: number } | null {
   if (hits.length === 0) return null;
   if (parsed.grams) {
-    const match100 = hits.find((h) => servingMatchesUnit(h.servingLabel, 'g'));
-    if (match100) return { selected: match100, qty: Math.max(0.25, round1(parsed.grams / 100)) };
+    for (const h of hits) {
+      const m = /\b(\d+(?:\.\d+)?)\s*(?:g|ml)\b/i.exec(h.servingLabel);
+      if (m) {
+        const base = Number(m[1]);
+        if (base > 0) {
+          return { selected: h, qty: Math.max(0.25, round1(parsed.grams / base)) };
+        }
+      }
+    }
     return null;
   }
   if (parsed.unit && STRICT_UNIT_SET.has(parsed.unit)) {
