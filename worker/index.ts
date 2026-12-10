@@ -104,6 +104,7 @@ export async function verifySessionToken(
   const dot = token.indexOf('.');
   if (dot <= 0) return false;
   const expStr = token.slice(0, dot);
+  if (!/^\d+$/.test(expStr)) return false;
   const sigHex = token.slice(dot + 1);
   const expMs = Number(expStr);
   if (!Number.isFinite(expMs) || expMs <= nowMs) return false;
@@ -145,15 +146,20 @@ function isSafePublicHttpsUrl(raw: string): boolean {
   }
   if (u.protocol !== 'https:' || u.username || u.password) return false;
   const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
     return false;
   }
   if (
     host === '::1' ||
     host === '0:0:0:0:0:0:0:1' ||
-    host.startsWith('fc') ||
-    host.startsWith('fd') ||
-    host.startsWith('fe80:')
+    host === '::' ||
+    host === '0:0:0:0:0:0:0:0' ||
+    (host.includes(':') &&
+      (host.startsWith('fc') ||
+        host.startsWith('fd') ||
+        host.startsWith('fe80:') ||
+        host.startsWith('::ffff:') ||
+        host.includes(':ffff:')))
   ) {
     return false;
   }
@@ -163,6 +169,7 @@ function isSafePublicHttpsUrl(raw: string): boolean {
     if (
       a === 0 ||
       a === 10 ||
+      (a === 100 && b >= 64 && b <= 127) ||
       a === 127 ||
       (a === 169 && b === 254) ||
       (a === 172 && b >= 16 && b <= 31) ||
@@ -475,11 +482,23 @@ export async function handleApiRequest(
     }
 
     if (body.action === 'fetchRaw') {
-      const rawUrl = body.rawUrl ?? '';
-      if (!rawUrl.startsWith('https://gist.githubusercontent.com/')) {
+      const rawUrl = (body.rawUrl ?? '').trim();
+      let parsedRaw: URL | null = null;
+      try {
+        parsedRaw = new URL(rawUrl);
+      } catch {
+        parsedRaw = null;
+      }
+      if (
+        !parsedRaw ||
+        parsedRaw.protocol !== 'https:' ||
+        parsedRaw.hostname !== 'gist.githubusercontent.com' ||
+        parsedRaw.username ||
+        parsedRaw.password
+      ) {
         return jsonResponse({ error: 'Invalid gist raw URL' }, 400);
       }
-      const res = await fetchImpl(rawUrl, { signal: AbortSignal.timeout(10_000) });
+      const res = await fetchImpl(parsedRaw.href, { signal: AbortSignal.timeout(10_000) });
       if (!res.ok) return jsonResponse({ error: `GitHub raw HTTP ${res.status}` }, res.status);
       return jsonResponse({ content: await res.text() }, 200);
     }

@@ -161,6 +161,10 @@ function servingMatchesUnit(servingLabel: string, unit: string): boolean {
       return /\bcups?\b/.test(s);
     case 'oz':
       return /\boz\b/.test(s);
+    case 'skewer':
+      return /\bskewers?\b/.test(s);
+    case 'scoop':
+      return /\bscoops?\b/.test(s);
     case 'bowl':
       return /\b(?:bowl|plate|serving|order)\b/.test(s);
     case 'pc':
@@ -168,6 +172,26 @@ function servingMatchesUnit(servingLabel: string, unit: string): boolean {
     default:
       return true;
   }
+}
+
+const SERVING_COUNT_RE: Record<string, RegExp> = {
+  pc: /\b(\d+(?:\.\d+)?)\s*(?:pcs?|pieces?)\b/i,
+  slice: /\b(\d+(?:\.\d+)?)\s*slices?\b/i,
+  skewer: /\b(\d+(?:\.\d+)?)\s*skewers?\b/i,
+  scoop: /\b(\d+(?:\.\d+)?)\s*scoops?\b/i,
+  tbsp: /\b(\d+(?:\.\d+)?)\s*(?:tbsp|tablespoons?)\b/i,
+  tsp: /\b(\d+(?:\.\d+)?)\s*(?:tsp|teaspoons?)\b/i,
+  cup: /\b(\d+(?:\.\d+)?)\s*cups?\b/i,
+  oz: /\b(\d+(?:\.\d+)?)\s*oz\b/i,
+  pack: /\b(\d+(?:\.\d+)?)\s*packs?\b/i,
+};
+
+function extractServingUnitCount(servingLabel: string, unit: string): number | null {
+  const re = SERVING_COUNT_RE[unit];
+  if (!re) return null;
+  const m = re.exec(servingLabel);
+  const val = m ? Number(m[1]) : NaN;
+  return Number.isFinite(val) && val > 0 ? val : null;
 }
 
 function pickBestUnitMatch(
@@ -181,7 +205,7 @@ function pickBestUnitMatch(
       if (m) {
         const base = Number(m[1]);
         if (base > 0) {
-          return { selected: h, qty: Math.max(0.25, round1(parsed.grams / base)) };
+          return { selected: h, qty: Math.max(0.05, Math.round((parsed.grams / base) * 100) / 100) };
         }
       }
     }
@@ -189,10 +213,25 @@ function pickBestUnitMatch(
   }
   if (parsed.unit && STRICT_UNIT_SET.has(parsed.unit)) {
     const matched = hits.find((h) => servingMatchesUnit(h.servingLabel, parsed.unit!));
-    if (matched) return { selected: matched, qty: parsed.qty };
+    if (matched) {
+      const baseCount = extractServingUnitCount(matched.servingLabel, parsed.unit) ?? 1;
+      const scaledQty =
+        baseCount > 1 ? Math.max(0.05, Math.round((parsed.qty / baseCount) * 100) / 100) : parsed.qty;
+      return { selected: matched, qty: scaledQty };
+    }
     return null;
   }
-  return { selected: hits[0], qty: parsed.qty };
+  const top = hits[0];
+  if (parsed.unit) {
+    const baseCount = extractServingUnitCount(top.servingLabel, parsed.unit);
+    if (baseCount && baseCount > 1 && servingMatchesUnit(top.servingLabel, parsed.unit)) {
+      return {
+        selected: top,
+        qty: Math.max(0.05, Math.round((parsed.qty / baseCount) * 100) / 100),
+      };
+    }
+  }
+  return { selected: top, qty: parsed.qty };
 }
 
 export async function searchTier2Apis(

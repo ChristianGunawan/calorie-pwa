@@ -60,13 +60,20 @@ export function computeTargetBreakdown(input: {
   activity: number;
   goal: GoalMode;
 }): TargetBreakdown {
-  const s = input.sex === 'male' ? 5 : -161;
-  const bmrRaw = 10 * input.weightKg + 6.25 * input.heightCm - 5 * input.age + s;
-  const tdeeRaw = bmrRaw * input.activity;
-  const rawGoalKcal = Math.round(tdeeRaw + GOAL_OFFSETS[input.goal]);
+  const safeNum = (v: number, fallback: number, min: number, max: number) =>
+    Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
+  const age = safeNum(input.age, 27, 10, 120);
+  const heightCm = safeNum(input.heightCm, 170, 80, 250);
+  const weightKg = safeNum(input.weightKg, 70, 20, 350);
+  const activity = safeNum(input.activity, 1.2, 1.0, 2.5);
+  const s = input.sex === 'female' ? -161 : 5;
+  const bmrRaw = 10 * weightKg + 6.25 * heightCm - 5 * age + s;
+  const tdeeRaw = bmrRaw * activity;
+  const offset = GOAL_OFFSETS[input.goal] ?? 0;
+  const rawGoalKcal = Math.round(tdeeRaw + offset);
   const floorApplied = rawGoalKcal < 1200;
   const targetKcal = Math.max(1200, rawGoalKcal);
-  const targetProteinG = Math.round(1.8 * input.weightKg);
+  const targetProteinG = Math.round(1.8 * weightKg);
   const targetFatG = Math.round((targetKcal * 0.25) / 9);
   const remainingKcal = Math.max(0, targetKcal - targetProteinG * 4 - targetFatG * 9);
   const targetCarbsG = Math.round(remainingKcal / 4);
@@ -95,12 +102,13 @@ export function computeTargets(input: {
 }
 
 export function sumMealTotals(meals: Pick<MealEntry, 'kcal' | 'proteinG' | 'fatG' | 'carbsG'>[]): MacroTotals {
+  const n = (v: number) => (Number.isFinite(v) ? v : 0);
   return meals.reduce<MacroTotals>(
     (acc, m) => ({
-      kcal: Math.round(acc.kcal + m.kcal),
-      proteinG: round1(acc.proteinG + m.proteinG),
-      fatG: round1(acc.fatG + m.fatG),
-      carbsG: round1(acc.carbsG + m.carbsG),
+      kcal: Math.round(acc.kcal + n(m.kcal)),
+      proteinG: round1(acc.proteinG + n(m.proteinG)),
+      fatG: round1(acc.fatG + n(m.fatG)),
+      carbsG: round1(acc.carbsG + n(m.carbsG)),
     }),
     { kcal: 0, proteinG: 0, fatG: 0, carbsG: 0 }
   );
@@ -110,20 +118,25 @@ export function recomputeMealTotals(
   items: Pick<MealSubItem, 'selected' | 'qty'>[],
   multiplier = 1
 ): MacroTotals {
+  const n = (v: number) => (Number.isFinite(v) ? v : 0);
+  const mult = Number.isFinite(multiplier) && multiplier >= 0 ? multiplier : 0;
   const raw = items.reduce<MacroTotals>(
-    (acc, item) => ({
-      kcal: acc.kcal + item.selected.kcal * item.qty,
-      proteinG: acc.proteinG + item.selected.proteinG * item.qty,
-      fatG: acc.fatG + item.selected.fatG * item.qty,
-      carbsG: acc.carbsG + item.selected.carbsG * item.qty,
-    }),
+    (acc, item) => {
+      const q = Number.isFinite(item.qty) && item.qty >= 0 ? item.qty : 0;
+      return {
+        kcal: acc.kcal + n(item.selected.kcal) * q,
+        proteinG: acc.proteinG + n(item.selected.proteinG) * q,
+        fatG: acc.fatG + n(item.selected.fatG) * q,
+        carbsG: acc.carbsG + n(item.selected.carbsG) * q,
+      };
+    },
     { kcal: 0, proteinG: 0, fatG: 0, carbsG: 0 }
   );
   return {
-    kcal: Math.max(0, Math.round(raw.kcal * multiplier)),
-    proteinG: Math.max(0, round1(raw.proteinG * multiplier)),
-    fatG: Math.max(0, round1(raw.fatG * multiplier)),
-    carbsG: Math.max(0, round1(raw.carbsG * multiplier)),
+    kcal: Math.max(0, Math.round(raw.kcal * mult)),
+    proteinG: Math.max(0, round1(raw.proteinG * mult)),
+    fatG: Math.max(0, round1(raw.fatG * mult)),
+    carbsG: Math.max(0, round1(raw.carbsG * mult)),
   };
 }
 
@@ -263,10 +276,14 @@ const UNIT_NORMALIZE: Record<string, string> = {
   can: 'can',
   cans: 'can',
   oz: 'oz',
+  skewer: 'skewer',
+  skewers: 'skewer',
+  scoop: 'scoop',
+  scoops: 'scoop',
 };
 
 const COUNT_UNIT_RE =
-  'pcs?|pieces?|slices?|teaspoons?|tsp|tablespoons?|tbsp|cups?|bowls?|plates?|packs?|bottles?|cans?|oz';
+  'pcs?|pieces?|slices?|teaspoons?|tsp|tablespoons?|tbsp|cups?|bowls?|plates?|packs?|bottles?|cans?|oz|skewers?|scoops?';
 
 const SEARCH_IGNORE_WORDS = new Set([
   ...Object.keys(UNIT_NORMALIZE),
@@ -311,33 +328,43 @@ export function parseFoodQuantity(part: string): ParsedFoodQuantity {
   const trimmed = part.trim();
   if (!trimmed) return { qty: 1, cleanQuery: '' };
 
-  // 1. Trailing or leading metric weight (200g / 0.5kg / 150 ml)
+  // 1. Trailing or leading metric weight (200g / 0.5kg / 150 ml / 0.5L / 1.5 liters)
   const normWeight = (numStr: string, rawUnit: string): { grams: number; unit: 'g' | 'ml' } | null => {
     const val = Number(numStr);
-    const u = rawUnit.toLowerCase();
+    const u = rawUnit.trim().toLowerCase();
     const isKg = u === 'kg';
-    const grams = isKg ? Math.round(val * 1000) : val;
+    const isLiter = u === 'l' || u.startsWith('liter') || u.startsWith('litre');
+    const grams = isKg || isLiter ? Math.round(val * 1000) : val;
     if (!Number.isFinite(grams) || grams <= 0 || grams > 5000) return null;
-    return { grams, unit: u.startsWith('m') ? 'ml' : 'g' };
+    return { grams, unit: u.startsWith('m') || isLiter ? 'ml' : 'g' };
   };
-  const leadWeight = /^(\d+(?:\.\d+)?)\s*(g|grams?|kg|ml)\b\s*(?:of\s+)?(.+)$/i.exec(trimmed);
+  const leadWeight =
+    /^(\d+(?:\.\d+)?)(l\b|\s*(?:g|grams?|kg|ml|liters?|litres?)\b)\s*(?:of\s+)?(.+)$/i.exec(trimmed);
   if (leadWeight) {
     const w = normWeight(leadWeight[1], leadWeight[2]);
     if (w) return { qty: 1, grams: w.grams, unit: w.unit, cleanQuery: leadWeight[3].trim() };
   }
-  const trailWeight = /^(.+?)\s+(\d+(?:\.\d+)?)\s*(g|grams?|kg|ml)$/i.exec(trimmed);
+  const trailWeight =
+    /^(.+?)\s+(\d+(?:\.\d+)?)(l|\s*(?:g|grams?|kg|ml|liters?|litres?))$/i.exec(trimmed);
   if (trailWeight) {
     const w = normWeight(trailWeight[2], trailWeight[3]);
     if (w) return { qty: 1, grams: w.grams, unit: w.unit, cleanQuery: trailWeight[1].trim() };
   }
 
-  // 2. Trailing count + unit ("pizza 2 slices", "skippy 1 teaspoon")
+  // 2. Trailing count + unit ("pizza 2 slices", "skippy 1/2 teaspoon")
   const trailCountUnit = new RegExp(
-    `^(.+?)\\s+(\\d+(?:\\.\\d+)?)\\s*[x×]?\\s*(${COUNT_UNIT_RE})$`,
+    `^(.+?)\\s+(\\d+\\s*\\/\\s*\\d+|\\d+(?:\\.\\d+)?)\\s*[x×]?\\s*(${COUNT_UNIT_RE})$`,
     'i'
   ).exec(trimmed);
   if (trailCountUnit) {
-    const val = Number(trailCountUnit[2]);
+    const rawNum = trailCountUnit[2];
+    let val: number;
+    if (rawNum.includes('/')) {
+      const [n, d] = rawNum.split('/').map(Number);
+      val = d > 0 ? Math.round((n / d) * 100) / 100 : 0;
+    } else {
+      val = Number(rawNum);
+    }
     if (Number.isFinite(val) && val > 0 && val <= 50) {
       const unit = UNIT_NORMALIZE[trailCountUnit[3].toLowerCase()];
       return { qty: val, unit, cleanQuery: trailCountUnit[1].trim() };
@@ -734,24 +761,55 @@ function parseCsvRow(line: string): string[] {
   return fields;
 }
 
+function splitCsvRecords(csv: string): string[] {
+  const records: string[] = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < csv.length; i++) {
+    const ch = csv[i];
+    if (ch === '"') {
+      if (inQuotes && csv[i + 1] === '"') {
+        cur += '""';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+        cur += ch;
+      }
+    } else if (!inQuotes && (ch === '\n' || ch === '\r')) {
+      if (ch === '\r' && csv[i + 1] === '\n') i++;
+      if (cur.trim().length > 0) records.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim().length > 0) records.push(cur);
+  return records;
+}
+
 export function parseMealsCsv(csv: string): MealEntry[] {
-  const lines = csv.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const lines = splitCsvRecords(csv);
   if (lines.length <= 1) return [];
   const entries: MealEntry[] = [];
+  const num = (v: string): number => {
+    const x = Number(v);
+    return Number.isFinite(x) && x >= 0 ? x : 0;
+  };
   for (let i = 1; i < lines.length; i++) {
     const cols = parseCsvRow(lines[i]);
     if (cols.length < 10) continue;
+    const rawMult = Number(cols[5]);
     entries.push({
       id: cols[0],
       date: cols[1],
       time: cols[2],
       name: cols[3],
       source: cols[4],
-      multiplier: Number(cols[5]) || 1,
-      kcal: Number(cols[6]) || 0,
-      proteinG: Number(cols[7]) || 0,
-      fatG: Number(cols[8]) || 0,
-      carbsG: Number(cols[9]) || 0,
+      multiplier: Number.isFinite(rawMult) && rawMult > 0 ? rawMult : 1,
+      kcal: num(cols[6]),
+      proteinG: num(cols[7]),
+      fatG: num(cols[8]),
+      carbsG: num(cols[9]),
     });
   }
   return entries;
@@ -759,7 +817,7 @@ export function parseMealsCsv(csv: string): MealEntry[] {
 
 const RECAP_SLOT_PATTERNS: Array<{ re: RegExp; time: string }> = [
   { re: /^(?:snack\s+morning|morning\s+snack|am\s+snack)\b/i, time: '10:30' },
-  { re: /^(?:afternoon\s+snack|pm\s+snack|afternoon|tea(?:\s+time)?)\b/i, time: '15:30' },
+  { re: /^(?:afternoon\s+snack|pm\s+snack|afternoon|tea\s+time|tea(?=\s*(?:[:\-–]|$)))\b/i, time: '15:30' },
   { re: /^(?:evening\s+snack|midnight(?:\s+snack)?|late\s*night|late|supper|night)\b/i, time: '22:00' },
   { re: /^(?:evening\s+lunch|dinner|evening)\b/i, time: '19:00' },
   { re: /^(?:morning|breakfast)\b/i, time: '08:00' },
@@ -776,7 +834,7 @@ export function parseRecapLine(
   rawLine: string,
   defaultTime = '15:30'
 ): { time: string; cleanFoodQuery: string } | null {
-  let line = rawLine.replace(/^\s*(?:\d+[.)]\s+|[-*•]\s*)/, '').trim();
+  let line = rawLine.replace(/^\s*(?:\d+[.)](?:\s+|$)|[-*•]\s*)/, '').trim();
   if (!line) return null;
 
   let time = defaultTime;
@@ -785,11 +843,14 @@ export function parseRecapLine(
     let hh = Number(timeMatch[1]);
     const mm = timeMatch[2] ? Number(timeMatch[2]) : 0;
     const ampm = (timeMatch[3] || timeMatch[4])?.toLowerCase();
-    if (ampm === 'pm' && hh < 12) hh += 12;
-    if (ampm === 'am' && hh === 12) hh = 0;
-    if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
-      time = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
-      line = line.slice(timeMatch[0].length).trim();
+    const ampmOk = !ampm || (hh >= 1 && hh <= 12);
+    if (ampmOk) {
+      if (ampm === 'pm' && hh < 12) hh += 12;
+      if (ampm === 'am' && hh === 12) hh = 0;
+      if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+        time = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+        line = line.slice(timeMatch[0].length).trim();
+      }
     }
   } else {
     for (const slot of RECAP_SLOT_PATTERNS) {
@@ -823,12 +884,12 @@ export function parseRecapLine(
     .replace(/[.,!]+$/, '')
     .trim();
 
-  if (!/[a-z0-9]/i.test(line)) return null;
+  if (!/[\p{L}\p{N}]/u.test(line)) return null;
   return { time, cleanFoodQuery: line };
 }
 
 const RECAP_COMMA_SPLIT_RE =
-  /,\s*(?=(?:\d+[.)]\s+|[-*•]\s*)?(?:snack\s+morning|morning\s+snack|am\s+snack|afternoon\s+snack|pm\s+snack|evening\s+snack|evening\s+lunch|midnight(?:\s+snack)?|late\s*night|late|supper|night|dinner|evening|morning|breakfast|brunch|lunch|afternoon|tea(?:\s+time)?|snack|\d{1,2}(?:[:.]\d{2}|\s*(?:am|pm)))\b)/i;
+  /,\s*(?=(?:\d+[.)]\s+|[-*•]\s*)?(?:snack\s+morning|morning\s+snack|am\s+snack|afternoon\s+snack|pm\s+snack|evening\s+snack|evening\s+lunch|midnight(?:\s+snack)?|late\s*night|late|supper|night|dinner|evening|morning|breakfast|brunch|lunch|afternoon|tea\s+time|tea(?=\s*[:\-–])|snack|\d{1,2}(?:[:.]\d{2}|\s*(?:am|pm)))\b)/i;
 
 /** Splits multi-line, semicolon, or slot/time-prefixed comma Night Recap text into timed meal queries. */
 export function parseRecapText(

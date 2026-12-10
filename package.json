@@ -11,7 +11,7 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "pretest": "node scripts/compact-foods.mjs",
-    "test": "node --test --experimental-strip-types tests/core.test.ts tests/matrix.test.ts"
+    "test": "node --test --experimental-strip-types tests/core.test.ts tests/matrix.test.ts tests/exhaustive.test.ts"
   },
   "dependencies": {
     "tempo-food-db": "^1.0.0"

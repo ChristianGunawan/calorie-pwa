@@ -47,12 +47,33 @@ export function defaultSettings(): AppSettings {
 }
 
 export function loadProfile(): UserProfile {
+  const def = defaultProfile();
   try {
     const raw = localStorage.getItem(KEY_PROFILE);
-    if (!raw) return defaultProfile();
-    return { ...defaultProfile(), ...(JSON.parse(raw) as Partial<UserProfile>) };
+    if (!raw) return def;
+    const parsed = JSON.parse(raw) as Partial<UserProfile>;
+    if (!parsed || typeof parsed !== 'object') return def;
+    const posNum = (v: unknown, fallback: number, minZero = false): number =>
+      typeof v === 'number' && Number.isFinite(v) && (minZero ? v >= 0 : v > 0) ? v : fallback;
+    return {
+      age: posNum(parsed.age, def.age),
+      sex: parsed.sex === 'female' ? 'female' : parsed.sex === 'male' ? 'male' : def.sex,
+      heightCm: posNum(parsed.heightCm, def.heightCm),
+      weightKg: posNum(parsed.weightKg, def.weightKg),
+      activity: posNum(parsed.activity, def.activity),
+      goal:
+        parsed.goal === 'cut' || parsed.goal === 'maintain' || parsed.goal === 'bulk'
+          ? parsed.goal
+          : def.goal,
+      targetKcal: posNum(parsed.targetKcal, def.targetKcal),
+      targetProteinG: posNum(parsed.targetProteinG, def.targetProteinG),
+      targetFatG: posNum(parsed.targetFatG, def.targetFatG),
+      targetCarbsG: posNum(parsed.targetCarbsG, def.targetCarbsG, true),
+      manualOverride: Boolean(parsed.manualOverride),
+      onboarded: Boolean(parsed.onboarded),
+    };
   } catch {
-    return defaultProfile();
+    return def;
   }
 }
 
