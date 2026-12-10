@@ -10,6 +10,7 @@
     "build": "npm run prepare-db && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
+    "pretest": "node scripts/compact-foods.mjs",
     "test": "node --test --experimental-strip-types tests/core.test.ts tests/matrix.test.ts"
   },
   "dependencies": {
