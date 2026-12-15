@@ -69,7 +69,9 @@ test('Telegram logs Tier 1 multi-meal text ("breakfast 2 eggs, lunch ramen") and
     const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
     calls.push({ url: String(url), body });
     if (String(url).includes('script.google.com') && body.action === 'today') {
-      return new Response(JSON.stringify({ ok: true, count: 2, kcal: 680, proteinG: 37, fatG: 24.4, carbsG: 76.2 }));
+      return new Response(
+        JSON.stringify({ ok: true, count: 2, kcal: 680, proteinG: 37, carbsG: 76.2, fatG: 24.4, targetKcal: 1900 })
+      );
     }
     return new Response('{"ok":true,"appended":2}');
   };
@@ -82,12 +84,14 @@ test('Telegram logs Tier 1 multi-meal text ("breakfast 2 eggs, lunch ramen") and
   assert.equal(logRes.status, 200);
   const sheetAppend = calls.find((c) => c.url.includes('script.google.com'));
   assert.ok(sheetAppend);
-  const rows = sheetAppend.body.rows as Array<{ meal: string; time: string }>;
+  const rows = sheetAppend.body.rows as Array<{ mealSlot: string; meal: string; portion: string; time: string }>;
   assert.equal(rows.length, 2);
+  assert.equal(rows[0].mealSlot, 'Breakfast');
   assert.equal(rows[0].time, '08:00');
+  assert.equal(rows[1].mealSlot, 'Lunch');
   assert.equal(rows[1].time, '12:30');
   const tgReply = calls.find((c) => c.url.includes('sendMessage'));
-  assert.match(String(tgReply?.body.text), /Saved to Sheet/);
+  assert.match(String(tgReply?.body.text), /Saved to Food Log/);
 
   calls.length = 0;
   const todayRes = await handleApiRequest(
@@ -96,7 +100,7 @@ test('Telegram logs Tier 1 multi-meal text ("breakfast 2 eggs, lunch ramen") and
     fx
   );
   assert.equal(todayRes.status, 200);
-  assert.match(String(calls.find((c) => c.url.includes('sendMessage'))?.body.text), /680 kcal/);
+  assert.match(String(calls.find((c) => c.url.includes('sendMessage'))?.body.text), /680 \/ 1900 kcal/);
 });
 
 test('Telegram falls back Groq -> SiliconFlow for unknown dish & handles photo + deleteMessage', async () => {
@@ -132,7 +136,7 @@ test('Telegram falls back Groq -> SiliconFlow for unknown dish & handles photo +
   );
   assert.equal(txtRes.status, 200);
   const txtReply = calls.find((c) => c.url.includes('sendMessage'));
-  assert.match(String(txtReply?.body?.text), /Truffle Lobster Thermidor.*610 kcal.*\[siliconflow\]/);
+  assert.match(String(txtReply?.body?.text), /Lobster Thermidor.*610 kcal.*\[siliconflow\]/);
 
   calls.length = 0;
   const photoRes = await handleApiRequest(

@@ -1,7 +1,8 @@
 /**
  * Google Apps Script Web App bridge for CalTrack Telegram Bot.
- * Paste into Extensions -> Apps Script on your Spreadsheet, set Script Property
- * `WEBHOOK_SECRET`, and Deploy -> Web App (Execute as: Me, Access: Anyone).
+ * Matched to spreadsheet tabs: "Food Log" (A: Date, B: Meal, C: Food / Description,
+ * D: Portion / Notes, E: Calories (kcal), F: Protein (g), G: Carbs (g), H: Fat (g), I: Source)
+ * and "Daily Summary" (B6 target kcal).
  */
 function doPost(e) {
   var body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
@@ -10,41 +11,53 @@ function doPost(e) {
     return jsonOut({ ok: false, error: 'Unauthorized' });
   }
 
-  var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName('Food Log') || ss.getSheets()[0];
   var headers = ensureHeaders(sheet);
+  var cols = mapColumns(headers);
 
   if (body.action === 'today') {
     var target = String(body.date || '');
     var vals = sheet.getDataRange().getValues();
-    var idx = mapColumns(headers);
-    var count = 0, kcal = 0, p = 0, f = 0, c = 0;
+    var tz = ss.getSpreadsheetTimeZone() || 'Asia/Tokyo';
+    var count = 0, kcal = 0, p = 0, c = 0, f = 0;
     for (var i = 1; i < vals.length; i++) {
       var row = vals[i];
-      var d = row[idx.date] instanceof Date
-        ? Utilities.formatDate(row[idx.date], Session.getScriptTimeZone(), 'yyyy-MM-dd')
-        : String(row[idx.date] || '').slice(0, 10);
+      var d = row[cols.date] instanceof Date
+        ? Utilities.formatDate(row[cols.date], tz, 'yyyy-MM-dd')
+        : String(row[cols.date] || '').slice(0, 10);
       if (d !== target) continue;
       count++;
-      kcal += Number(row[idx.kcal]) || 0;
-      p += Number(row[idx.proteinG]) || 0;
-      f += Number(row[idx.fatG]) || 0;
-      c += Number(row[idx.carbsG]) || 0;
+      kcal += Number(row[cols.kcal]) || 0;
+      p += cols.proteinG >= 0 ? Number(row[cols.proteinG]) || 0 : 0;
+      c += cols.carbsG >= 0 ? Number(row[cols.carbsG]) || 0 : 0;
+      f += cols.fatG >= 0 ? Number(row[cols.fatG]) || 0 : 0;
     }
-    return jsonOut({ ok: true, count: count, kcal: Math.round(kcal), proteinG: r1(p), fatG: r1(f), carbsG: r1(c) });
+    var summary = ss.getSheetByName('Daily Summary');
+    var targetKcal = summary ? Number(summary.getRange('B6').getValue()) || 0 : 0;
+    return jsonOut({
+      ok: true,
+      count: count,
+      kcal: Math.round(kcal),
+      proteinG: r1(p),
+      carbsG: r1(c),
+      fatG: r1(f),
+      targetKcal: Math.round(targetKcal),
+    });
   }
 
   var rows = Array.isArray(body.rows) ? body.rows : [];
-  var cols = mapColumns(headers);
   var width = headers.length;
   rows.forEach(function (r) {
     var out = new Array(width).fill('');
     out[cols.date] = r.date || '';
-    if (cols.time >= 0) out[cols.time] = r.time || '';
-    out[cols.meal] = r.meal || '';
+    if (cols.mealSlot >= 0) out[cols.mealSlot] = r.mealSlot || 'Snack';
+    out[cols.food] = r.meal || '';
+    if (cols.portion >= 0) out[cols.portion] = r.portion || r.time || '';
     out[cols.kcal] = Number(r.kcal) || 0;
     if (cols.proteinG >= 0) out[cols.proteinG] = Number(r.proteinG) || 0;
-    if (cols.fatG >= 0) out[cols.fatG] = Number(r.fatG) || 0;
     if (cols.carbsG >= 0) out[cols.carbsG] = Number(r.carbsG) || 0;
+    if (cols.fatG >= 0) out[cols.fatG] = Number(r.fatG) || 0;
     if (cols.source >= 0) out[cols.source] = r.source || '';
     sheet.appendRow(out);
   });
@@ -53,7 +66,7 @@ function doPost(e) {
 
 function ensureHeaders(sheet) {
   if (sheet.getLastRow() === 0) {
-    var def = ['Date', 'Time', 'Meal', 'kcal', 'Protein (g)', 'Fat (g)', 'Carbs (g)', 'Source'];
+    var def = ['Date', 'Meal', 'Food / Description', 'Portion / Notes', 'Calories (kcal)', 'Protein (g)', 'Carbs (g)', 'Fat (g)', 'Source'];
     sheet.appendRow(def);
     return def;
   }
@@ -63,18 +76,20 @@ function ensureHeaders(sheet) {
 function mapColumns(headers) {
   var find = function (re, fallback) {
     for (var i = 0; i < headers.length; i++) {
-      if (re.test(headers[i].toLowerCase())) return i;
+      if (re.test(headers[i].toLowerCase().trim())) return i;
     }
     return fallback;
   };
+  var foodIdx = find(/food|description|item|desc/, -1);
   return {
     date: find(/date|day/, 0),
-    time: find(/time/, -1),
-    meal: find(/meal|food|item|name|desc/, 1),
-    kcal: find(/kcal|cal/, 2),
+    mealSlot: foodIdx >= 0 ? find(/^meal$/, 1) : -1,
+    food: foodIdx >= 0 ? foodIdx : find(/meal/, 2),
+    portion: find(/portion|note|serving/, -1),
+    kcal: find(/kcal|cal/, 4),
     proteinG: find(/protein/, -1),
-    fatG: find(/fat/, -1),
     carbsG: find(/carb/, -1),
+    fatG: find(/fat/, -1),
     source: find(/source|tier/, -1),
   };
 }

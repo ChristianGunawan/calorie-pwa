@@ -30,12 +30,18 @@ interface TelegramUpdate {
 interface SheetMealRow {
   date: string;
   time: string;
+  mealSlot: string;
   meal: string;
+  portion: string;
   kcal: number;
   proteinG: number;
-  fatG: number;
   carbsG: number;
+  fatG: number;
   source: string;
+}
+
+interface ResolvedDisplayRow extends SheetMealRow {
+  providerTag: string;
 }
 
 function jsonOk(body: unknown = { ok: true }, status = 200): Response {
@@ -48,6 +54,15 @@ function jsonOk(body: unknown = { ok: true }, status = 200): Response {
 function jstDateTime(nowMs = Date.now()): { date: string; time: string } {
   const iso = new Date(nowMs + 9 * 3600_000).toISOString();
   return { date: iso.slice(0, 10), time: iso.slice(11, 16) };
+}
+
+function inferMealSlot(time: string): string {
+  if (time < '10:00') return 'Breakfast';
+  if (time < '11:30') return 'AM Snack';
+  if (time < '14:30') return 'Lunch';
+  if (time < '17:30') return 'Snack';
+  if (time < '21:00') return 'Dinner';
+  return 'Late';
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -73,17 +88,20 @@ async function runVisionOrTextAi(
   fetchImpl: typeof fetch,
   input: { text?: string; imageDataUrl?: string; caption?: string }
 ): Promise<{
-  mealName: string;
-  kcal: number;
-  proteinG: number;
-  fatG: number;
-  carbsG: number;
-  source: 'groq' | 'siliconflow';
+  provider: 'groq' | 'siliconflow';
+  items: Array<{
+    name: string;
+    portion: string;
+    kcal: number;
+    proteinG: number;
+    carbsG: number;
+    fatG: number;
+  }>;
 }> {
   const system =
     'You are a nutrition estimator. Return ONLY valid JSON: ' +
-    '{"mealName":"short descriptive meal name","items":[{"name":"item","qty":1,"kcal":0,"proteinG":0,"fatG":0,"carbsG":0}]}. ' +
-    'Use realistic standard portions.';
+    '{"mealName":"short descriptive meal name","items":[{"name":"item","servingLabel":"1 serving (~150g)","qty":1,"kcal":0,"proteinG":0,"fatG":0,"carbsG":0}]}. ' +
+    'Use realistic standard portions (Japan, Indonesia, US).';
 
   const userContent = input.imageDataUrl
     ? [
@@ -132,27 +150,20 @@ async function runVisionOrTextAi(
   );
   if (rawItems.length === 0) throw new Error('AI returned 0 items');
 
-  let kcal = 0;
-  let proteinG = 0;
-  let fatG = 0;
-  let carbsG = 0;
-  const names: string[] = [];
-  for (const it of rawItems) {
-    const q = Math.max(0.25, Number(it.qty) || 1);
-    kcal += Math.max(0, Number(it.kcal) || 0) * q;
-    proteinG += Math.max(0, Number(it.proteinG) || 0) * q;
-    fatG += Math.max(0, Number(it.fatG) || 0) * q;
-    carbsG += Math.max(0, Number(it.carbsG) || 0) * q;
-    names.push(String(it.name ?? 'Item').trim() || 'Item');
-  }
-
   return {
-    mealName: String(parsed.mealName ?? '').trim() || names.join(' + '),
-    kcal: Math.round(kcal),
-    proteinG: round1(proteinG),
-    fatG: round1(fatG),
-    carbsG: round1(carbsG),
-    source: chosen.source,
+    provider: chosen.source,
+    items: rawItems.map((it) => {
+      const q = Math.max(0.25, Number(it.qty) || 1);
+      const label = String(it.servingLabel ?? '1 serving').trim() || '1 serving';
+      return {
+        name: String(it.name ?? parsed.mealName ?? 'Item').trim() || 'Item',
+        portion: q !== 1 ? `${q}x ${label}` : label,
+        kcal: Math.max(0, Math.round((Number(it.kcal) || 0) * q)),
+        proteinG: Math.max(0, round1((Number(it.proteinG) || 0) * q)),
+        carbsG: Math.max(0, round1((Number(it.carbsG) || 0) * q)),
+        fatG: Math.max(0, round1((Number(it.fatG) || 0) * q)),
+      };
+    }),
   };
 }
 
@@ -176,24 +187,19 @@ async function resolveTextMeals(
   fetchImpl: typeof fetch,
   fallbackTime: string,
   dateStr: string
-): Promise<SheetMealRow[]> {
+): Promise<ResolvedDisplayRow[]> {
   const parsedMeals = parseRecapText(text);
   const entries = parsedMeals.length > 0 ? parsedMeals : [{ time: fallbackTime, cleanFoodQuery: text.trim() }];
   const hasExplicitDefaultSlot =
     parsedMeals.length > 1 ||
     /^(?:\s*(?:\d+[.)]\s+|[-*•]\s*))?(?:15[:.]30|3[:.]30\s*pm|afternoon|pm\s+snack|snack|tea\s+time)/i.test(text);
 
-  const rows: SheetMealRow[] = [];
+  const rows: ResolvedDisplayRow[] = [];
   for (const entry of entries) {
     const time = entry.time === '15:30' && !hasExplicitDefaultSlot ? fallbackTime : entry.time;
+    const mealSlot = inferMealSlot(time);
     const parts = splitComboQuery(entry.cleanFoodQuery);
-    const matchedNames: string[] = [];
     const unmatched: string[] = [];
-    const sources = new Set<string>();
-    let kcal = 0;
-    let proteinG = 0;
-    let fatG = 0;
-    let carbsG = 0;
 
     for (const part of parts) {
       const pq = parseFoodQuantity(part);
@@ -210,12 +216,22 @@ async function resolveTextMeals(
             continue;
           }
         }
-        kcal += hit.kcal * qty;
-        proteinG += hit.proteinG * qty;
-        fatG += hit.fatG * qty;
-        carbsG += hit.carbsG * qty;
-        matchedNames.push(qty !== 1 ? `${qty}x ${hit.name}` : hit.name);
-        sources.add(hit.source);
+        const portionText = pq.grams
+          ? `${pq.grams}${pq.unit ?? 'g'} (${time})`
+          : `${qty !== 1 ? `${qty}x ` : ''}${hit.servingLabel} (${time})`;
+        rows.push({
+          date: dateStr,
+          time,
+          mealSlot,
+          meal: hit.name,
+          portion: portionText,
+          kcal: Math.max(0, Math.round(hit.kcal * qty)),
+          proteinG: Math.max(0, round1(hit.proteinG * qty)),
+          carbsG: Math.max(0, round1(hit.carbsG * qty)),
+          fatG: Math.max(0, round1(hit.fatG * qty)),
+          source: `Telegram (${hit.source})`,
+          providerTag: hit.source,
+        });
       } else {
         unmatched.push(part);
       }
@@ -223,29 +239,27 @@ async function resolveTextMeals(
 
     if (unmatched.length > 0) {
       const ai = await runVisionOrTextAi(env, fetchImpl, { text: unmatched.join(', ') });
-      kcal += ai.kcal;
-      proteinG += ai.proteinG;
-      fatG += ai.fatG;
-      carbsG += ai.carbsG;
-      matchedNames.push(ai.mealName);
-      sources.add(ai.source);
+      for (const it of ai.items) {
+        rows.push({
+          date: dateStr,
+          time,
+          mealSlot,
+          meal: it.name,
+          portion: `${it.portion} (${time})`,
+          kcal: it.kcal,
+          proteinG: it.proteinG,
+          carbsG: it.carbsG,
+          fatG: it.fatG,
+          source: 'Chat Estimate',
+          providerTag: ai.provider,
+        });
+      }
     }
-
-    rows.push({
-      date: dateStr,
-      time,
-      meal: matchedNames.join(' + ') || entry.cleanFoodQuery,
-      kcal: Math.max(0, Math.round(kcal)),
-      proteinG: Math.max(0, round1(proteinG)),
-      fatG: Math.max(0, round1(fatG)),
-      carbsG: Math.max(0, round1(carbsG)),
-      source: Array.from(sources).join('+') || 'preset',
-    });
   }
   return rows;
 }
 
-async function resolvePhotoMeal(
+async function resolvePhotoMeals(
   photos: TelegramPhotoSize[],
   caption: string,
   botToken: string,
@@ -253,7 +267,7 @@ async function resolvePhotoMeal(
   fetchImpl: typeof fetch,
   date: string,
   time: string
-): Promise<SheetMealRow> {
+): Promise<ResolvedDisplayRow[]> {
   const withinLimit = photos.filter((p) => (p.file_size ?? 0) <= 1_200_000);
   const chosen = (withinLimit.length > 0 ? withinLimit[withinLimit.length - 1] : photos[0])!;
   const getFileRes = await fetchImpl(
@@ -272,17 +286,21 @@ async function resolvePhotoMeal(
   const bytes = new Uint8Array(await binRes.arrayBuffer());
   const dataUrl = `data:image/jpeg;base64,${bytesToBase64(bytes)}`;
   const ai = await runVisionOrTextAi(env, fetchImpl, { imageDataUrl: dataUrl, caption });
+  const mealSlot = inferMealSlot(time);
 
-  return {
+  return ai.items.map((it) => ({
     date,
     time,
-    meal: ai.mealName,
-    kcal: ai.kcal,
-    proteinG: ai.proteinG,
-    fatG: ai.fatG,
-    carbsG: ai.carbsG,
-    source: ai.source,
-  };
+    mealSlot,
+    meal: it.name,
+    portion: `${it.portion} (${time})`,
+    kcal: it.kcal,
+    proteinG: it.proteinG,
+    carbsG: it.carbsG,
+    fatG: it.fatG,
+    source: 'Photo Estimate',
+    providerTag: ai.provider,
+  }));
 }
 
 /** Handles POST /api/telegram webhook requests locked by secret header + allowed chat_id. */
@@ -361,11 +379,19 @@ export async function handleTelegramWebhook(
         body: JSON.stringify({ secret: sheetsSecret, action: 'today', date }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const d = (await res.json()) as { count?: number; kcal?: number; proteinG?: number; fatG?: number; carbsG?: number };
+      const d = (await res.json()) as {
+        count?: number;
+        kcal?: number;
+        proteinG?: number;
+        carbsG?: number;
+        fatG?: number;
+        targetKcal?: number;
+      };
+      const targetSuffix = d.targetKcal ? ` / ${Math.round(d.targetKcal)}` : '';
       await send(
-        `Today (${date}): ${Math.round(d.kcal ?? 0)} kcal · P ${round1(d.proteinG ?? 0)}g / F ${round1(
-          d.fatG ?? 0
-        )}g / C ${round1(d.carbsG ?? 0)}g (${d.count ?? 0} meals)`
+        `Today (${date}): ${Math.round(d.kcal ?? 0)}${targetSuffix} kcal · P ${round1(d.proteinG ?? 0)}g · C ${round1(
+          d.carbsG ?? 0
+        )}g · F ${round1(d.fatG ?? 0)}g (${d.count ?? 0} items)`
       );
     } catch (e) {
       await send(`Sheet /today failed: ${e instanceof Error ? e.message : 'error'}`);
@@ -374,14 +400,15 @@ export async function handleTelegramWebhook(
   }
 
   try {
-    const rows =
+    const displayRows =
       msg.photo && msg.photo.length > 0
-        ? [await resolvePhotoMeal(msg.photo, msg.caption ?? '', botToken, env, fetchImpl, date, time)]
+        ? await resolvePhotoMeals(msg.photo, msg.caption ?? '', botToken, env, fetchImpl, date, time)
         : text
           ? await resolveTextMeals(text, env, fetchImpl, time, date)
           : [];
-    if (rows.length === 0) return jsonOk();
+    if (displayRows.length === 0) return jsonOk();
 
+    const rows: SheetMealRow[] = displayRows.map(({ providerTag: _p, ...r }) => r);
     let sheetNote = 'Sheet skipped (no URL)';
     if (sheetsUrl) {
       try {
@@ -393,16 +420,17 @@ export async function handleTelegramWebhook(
           body: JSON.stringify({ secret: sheetsSecret, action: 'append', rows }),
         });
         if (!sRes.ok) throw new Error(`HTTP ${sRes.status}`);
-        sheetNote = 'Saved to Sheet';
+        sheetNote = 'Saved to Food Log';
       } catch (err) {
         sheetNote = `Sheet error: ${err instanceof Error ? err.message : 'failed'}`;
       }
     }
 
-    const lines = rows.map(
-      (r) => `• ${r.time} ${r.meal}: ${r.kcal} kcal (P ${r.proteinG}g · F ${r.fatG}g · C ${r.carbsG}g) [${r.source}]`
+    const lines = displayRows.map(
+      (r) =>
+        `• [${r.mealSlot}] ${r.meal}: ${r.kcal} kcal (P ${r.proteinG}g · C ${r.carbsG}g · F ${r.fatG}g) [${r.providerTag}]`
     );
-    const totKcal = rows.reduce((s, r) => s + r.kcal, 0);
+    const totKcal = displayRows.reduce((s, r) => s + r.kcal, 0);
     await send(`${lines.join('\n')}\nTotal: ${totKcal} kcal · ${sheetNote}`);
 
     if (deleteInput.toLowerCase() === 'true') {
