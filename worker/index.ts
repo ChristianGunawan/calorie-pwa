@@ -1,3 +1,5 @@
+import { handleTelegramWebhook } from './telegram.ts';
+
 export type SecretBinding = string | { get: () => Promise<string> };
 
 export interface WorkerEnv {
@@ -8,13 +10,19 @@ export interface WorkerEnv {
   SILICONFLOW_MODEL?: SecretBinding;
   GITHUB_TOKEN?: SecretBinding;
   GIST_ID?: SecretBinding;
+  TELEGRAM_BOT_TOKEN?: SecretBinding;
+  TELEGRAM_WEBHOOK_SECRET?: SecretBinding;
+  TELEGRAM_ALLOWED_CHAT_ID?: SecretBinding;
+  SHEETS_WEBHOOK_URL?: SecretBinding;
+  SHEETS_WEBHOOK_SECRET?: SecretBinding;
+  TELEGRAM_DELETE_INPUT?: SecretBinding;
   ASSETS?: { fetch: (req: Request) => Promise<Response> };
 }
 
-const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
-const GROQ_MODEL = 'qwen/qwen3.8-27b';
-const DEFAULT_SILICONFLOW_URL = 'https://api.siliconflow.com/v1/chat/completions';
-const DEFAULT_SILICONFLOW_MODEL = 'Qwen/Qwen3-VL-8B-Instruct';
+export const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
+export const GROQ_MODEL = 'qwen/qwen3.8-27b';
+export const DEFAULT_SILICONFLOW_URL = 'https://api.siliconflow.com/v1/chat/completions';
+export const DEFAULT_SILICONFLOW_MODEL = 'Qwen/Qwen3-VL-8B-Instruct';
 const MAX_AI_BODY_BYTES = 1_500_000;
 const SESSION_TTL_SEC = 90 * 24 * 60 * 60;
 const COOKIE_NAME = 'ct_session';
@@ -210,7 +218,7 @@ function validateAiMessages(messages: unknown): boolean {
   return true;
 }
 
-async function callUpstreamChat(params: {
+export async function callUpstreamChat(params: {
   url: string;
   apiKey: string;
   model: string;
@@ -250,7 +258,7 @@ function githubHeaders(token: string): Record<string, string> {
   };
 }
 
-async function readEnvSecret(env: WorkerEnv, key: string): Promise<string> {
+export async function readEnvSecret(env: WorkerEnv, key: string): Promise<string> {
   const rec = env as unknown as Record<string, unknown>;
   let raw: unknown = rec[key];
   if (raw === undefined) {
@@ -280,6 +288,12 @@ export async function handleApiRequest(
   fetchImpl: typeof fetch = fetch
 ): Promise<Response> {
   const url = new URL(req.url);
+  if (url.pathname === '/api/telegram') {
+    if (req.method !== 'POST') {
+      return jsonResponse({ error: 'Method not allowed' }, 405);
+    }
+    return handleTelegramWebhook(req, env, fetchImpl);
+  }
   const passcode = await readEnvSecret(env, 'APP_PASSCODE');
 
   if (req.method === 'GET' && url.pathname === '/api/status') {
